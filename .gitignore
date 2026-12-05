@@ -1,0 +1,3 @@
+windows-app/out/
+*.bak
+__pycache__/
