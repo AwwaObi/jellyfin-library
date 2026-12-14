@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-// Plain-text logs in a folder on the Desktop, easy to find and to send: each sort with a problem (or any
+// Plain-text logs in a folder beside the application, easy to find and to send: each sort with a problem (or any
 // other error) gets its own file, named by date and time. Only the newest KeepFiles are kept.
 internal static class AppLog
 {
@@ -17,7 +17,7 @@ internal static class AppLog
     private const int KeepFiles = 20;
     private const string TimeFormat = "yyyy-MM-dd HH-mm-ss";
 
-    public static string Folder { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Jellyfin Library Logs"); } }
+    public static string Folder { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Logs"); } }
 
     // Each entry as it is written, for the app's Log tab.
     public static event Action<string> Written;
@@ -29,7 +29,6 @@ internal static class AppLog
             lock (Gate)
             {
                 Directory.CreateDirectory(Folder);
-                MoveOldSingleLog();
                 string kind = new string(title.Split(new[] { " on ", " (" }, StringSplitOptions.None)[0]
                     .Where(c => char.IsLetterOrDigit(c) || c == ' ' || c == '-').ToArray()).Trim();
                 if (kind.Length > 40) kind = kind.Substring(0, 40).Trim();
@@ -47,7 +46,10 @@ internal static class AppLog
                 if (written != null) written(text.ToString());
             }
         }
-        catch (Exception) { }
+        catch (Exception error) {
+            var written=Written;
+            if(written!=null) try { written("Log could not be saved in "+Folder+" - "+error.Message+Environment.NewLine+title+Environment.NewLine+details); } catch {}
+        }
     }
 
     // Only files this class named (they start with a date and time) are ever deleted.
@@ -62,17 +64,6 @@ internal static class AppLog
         foreach (var file in logs) { try { file.Delete(); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
-    // The single log of earlier versions goes into the folder once, under its own name (never deleted).
-    private static void MoveOldSingleLog()
-    {
-        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        foreach (string name in new[] { "Jellyfin Library - Log.txt", "Jellyfin Library - Log (older).txt" })
-        {
-            string old = Path.Combine(desktop, name);
-            string target = Path.Combine(Folder, "Earlier log - " + name);
-            if (File.Exists(old) && !File.Exists(target)) { try { File.Move(old, target); } catch (IOException) { } }
-        }
-    }
 }
 
 // A second name for a file on the same NTFS drive: instant, and no extra disk space.
@@ -188,7 +179,7 @@ internal sealed partial class LibraryWindow
     private readonly Timer autoSortTimer = new Timer { Interval = 3000 };
     // After a sort found the lock held by another one, the Inbox is tried again this much later.
     private readonly Timer lockRetry = new Timer { Interval = 20000 };
-    private bool sortLocked, askingOldFiles;
+    private bool sortLocked;
     private int lockRetries;
     // Files in the Inbox (and REPLACE) from before the last sort or app start, as "path|size|time": automatic
     // sorts skip them; the user is asked whether to sort them.
@@ -216,8 +207,6 @@ internal sealed partial class LibraryWindow
             waiting + " waiting" + (serverRate > 0 ? " · " + TimeLeft(waiting / serverRate) : "");
         serverBar.Value = serverPeak > 0 ? (serverPeak - waiting) * 100 / serverPeak : 0;
     }
-    private HashSet<string> filesAfterLastSort = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    private ToolStripMenuItem autoSortItem, startupItem;
 
     private string AutoSortOffPath { get { return Path.Combine(state, "auto-sort.off"); } }
     private bool AutoSort { get { return !File.Exists(AutoSortOffPath); } }
@@ -228,25 +217,7 @@ internal sealed partial class LibraryWindow
     private void SetUpAutomation(ContextMenuStrip menu)
     {
         menu.Items.Insert(0, new ToolStripMenuItem("Connect to Server…", null, (sender, args) => QuickConnect()));
-        menu.Items.Add(new ToolStripSeparator());
-        autoSortItem = new ToolStripMenuItem("Sort Automatically", null, (sender, args) => ToggleAutoSort()) { Checked = AutoSort };
-        startupItem = new ToolStripMenuItem("Start with Windows", null, (sender, args) => ToggleStartup()) { Checked = StartsWithWindows() };
-        menu.Items.Add(autoSortItem);
-        // On: each new subtitle is timed to its episode's audio before it goes up. Off: it goes up as it is.
-        var syncItem = new ToolStripMenuItem("Sync Subtitles to Audio") { Checked = SyncNewSubtitles };
-        syncItem.Click += (sender, args) => {
-            try
-            {
-                if (SyncNewSubtitles) { Directory.CreateDirectory(state); File.WriteAllText(SubtitleSyncOffPath, ""); }
-                else File.Delete(SubtitleSyncOffPath);
-            }
-            catch (Exception error) { SetStatus(error.Message, Warning); }
-            syncItem.Checked = SyncNewSubtitles;
-            SetStatus(SyncNewSubtitles ? "New subtitles are synced to the audio." : "New subtitles go up as they are (no sync).", Muted);
-        };
-        menu.Items.Add(syncItem);
-        menu.Items.Add(startupItem);
-        menu.Items.Add("Open Logs Folder", null, (sender, args) => OpenDesktopLog());
+        pageMenus[2].Items.Add("Open Logs Folder", null, (sender, args) => OpenLogsFolder());
         // The server publishes uploads one at a time: the title shows how many are still waiting there.
         serverQueueTimer.Tick += async (sender, args) => {
             string share = configured ? settings.UploadShare : null;
@@ -266,8 +237,8 @@ internal sealed partial class LibraryWindow
             autoSortTimer.Stop();
             if (closing || !configured || !AutoSort) return;
             // Changes made while a sort runs are checked again once it is over.
-            // While the "old files" question is open nothing starts on its own; checked again after it.
-            if (running || askingOldFiles) { autoSortTimer.Start(); return; }
+            // A new arrival during a transfer gets another pass.
+            if (running) { autoSortTimer.Start(); return; }
             if (!HasNewInboxFiles()) return;
             await RunJob(false);
         };
@@ -278,7 +249,7 @@ internal sealed partial class LibraryWindow
         jellyfinFollowUp.Tick += async (sender, args) => {
             jellyfinFollowUp.Stop();
             if (closing || !configured) return;
-            if (running || askingOldFiles) { jellyfinFollowUp.Start(); return; }
+            if (running) { jellyfinFollowUp.Start(); return; }
             // New files in the Inbox: a normal sort, so their results are shown (it also does the Jellyfin update).
             // Otherwise quiet: the results of the last sort stay on screen; the log gets an entry only if something was updated.
             if (HasNewInboxFiles()) await RunJob(false);
@@ -290,7 +261,6 @@ internal sealed partial class LibraryWindow
             serverQueueTimer.Dispose();
             jellyfinFollowUp.Dispose();
             if (inboxWatcher != null) inboxWatcher.Dispose();
-            HideFinishingIcon();
         };
     }
 
@@ -298,6 +268,7 @@ internal sealed partial class LibraryWindow
     private void StartAutomation()
     {
         if (!configured) { BeginInvoke((Action)QuickConnect); return; }
+        NoteSortFinished();
         WatchInbox();
         var current = settings;
         Task.Run(() => {
@@ -309,24 +280,28 @@ internal sealed partial class LibraryWindow
             if (closing || IsDisposed || current != settings) return;
             if (!task.Result) { SetStatus("The server's shares can't be reached. Settings > Connect to Server signs in again.", Warning); return; }
             // Files already in the Inbox when the app starts are old: they are sorted only if the user agrees.
-            NoteSortFinished();
-            AskAboutOldFiles();
+            ReviewWaitingFiles();
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
-    // Supported files directly in the Inbox and in REPLACE (UNFOUND and ALREADY THERE have their own rules).
+    // Recursively enumerate ordinary Inbox folders and manual replacements.
     private List<FileInfo> InboxFiles()
     {
         var files = new List<FileInfo>();
-        foreach (string folder in new[] { settings.Inbox, Path.Combine(settings.Inbox, "REPLACE") })
-        {
-            try
-            {
-                if (!Directory.Exists(folder)) continue;
-                files.AddRange(new DirectoryInfo(folder).EnumerateFiles()
-                    .Where(file => SupportedExtensions.Contains(file.Extension, StringComparer.OrdinalIgnoreCase)));
-            }
-            catch (Exception) { }
+        if(settings==null || string.IsNullOrEmpty(settings.Inbox)) return files;
+        var pending=new Stack<string>();pending.Push(settings.Inbox);
+        while(pending.Count>0){
+            string folder=pending.Pop();
+            try {
+                var dir=new DirectoryInfo(folder);
+                if(!dir.Exists || (dir.Attributes & FileAttributes.ReparsePoint)!=0)continue;
+                foreach(var child in dir.EnumerateDirectories()){
+                    if(folder==settings.Inbox && (child.Name.Equals("UNFOUND",StringComparison.OrdinalIgnoreCase)||child.Name.Equals("ALREADY THERE",StringComparison.OrdinalIgnoreCase)))continue;
+                    if((child.Attributes & FileAttributes.ReparsePoint)==0)pending.Push(child.FullName);
+                }
+                foreach(var f in dir.EnumerateFiles())
+                    if((f.Attributes&FileAttributes.ReparsePoint)==0 && SupportedExtensions.Contains(f.Extension,StringComparer.OrdinalIgnoreCase))files.Add(f);
+            } catch(IOException){} catch(UnauthorizedAccessException){}
         }
         return files;
     }
@@ -339,34 +314,25 @@ internal sealed partial class LibraryWindow
         return InboxFiles().Where(file => oldInboxFiles.Contains(FileKey(file))).Select(file => file.FullName).ToList();
     }
 
-    private async void AskAboutOldFiles()
+    private async void ReviewWaitingFiles()
     {
         if (closing || running || !configured) return;
         LoadInboxReasons();
         var old = InboxFiles().Where(file => oldInboxFiles.Contains(FileKey(file))).ToList();
         // Already sorted once but left by a slow server: checked again without a question (deleted if the
         // server has them, sent again if not). Only files never sorted are asked about.
-        var recheck = old.Where(NeedsOnlyRecheck).Select(file => file.FullName).ToList();
+        var recheck = old.Where(f=>!IsReplacement(f)&&NeedsOnlyRecheck(f)).Select(file => file.FullName).ToList();
         if (recheck.Count > 0)
         {
             await RunJob(false, onlyFiles: recheck);
             if (closing) return;
         }
-        var unsorted = InboxFiles().Where(file => oldInboxFiles.Contains(FileKey(file)) && !NeedsOnlyRecheck(file))
-            .Select(file => file.FullName).ToList();
-        int count = unsorted.Count;
-        if (count == 0) return;
-        DialogResult answer;
-        askingOldFiles = true;
-        try
-        {
-            answer = MessageBox.Show(this,
-                count + (count == 1 ? " file in the Inbox was" : " files in the Inbox were") + " not sorted before.\n\nSort " +
-                (count == 1 ? "it" : "them") + " now?", "Jellyfin Library", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (closing || running || !configured) return;
+        if (InboxFiles().Any(file => oldInboxFiles.Contains(FileKey(file)))) {
+            if (selectedTab == 0) SelectTab(1);
+            if (selectedTab == 1) RefreshInbox();
+            SetStatus("Files are waiting in Inbox. Review them when ready.", Warning);
         }
-        finally { askingOldFiles = false; }
-        if (answer == DialogResult.Yes) await RunJob(false, onlyFiles: unsorted);
-        else SetStatus(count + " old file(s) in the Inbox are left as they are. Sort Inbox sorts them.", Muted);
     }
 
     private void WatchInbox()
@@ -374,7 +340,7 @@ internal sealed partial class LibraryWindow
         if (inboxWatcher != null) { inboxWatcher.Dispose(); inboxWatcher = null; }
         if (!configured || !AutoSort || string.IsNullOrEmpty(settings.Inbox) || !Directory.Exists(settings.Inbox)) return;
         inboxWatcher = new FileSystemWatcher(settings.Inbox) {
-            IncludeSubdirectories = false, NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite
+            IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.Size | NotifyFilters.LastWrite
         };
         // Every change restarts the timer, so the sort starts once copying has been quiet for a few seconds.
         FileSystemEventHandler changed = (sender, args) => {
@@ -389,27 +355,31 @@ internal sealed partial class LibraryWindow
     }
 
     // Files left after a sort (for example ones that failed) do not start another sort until they change.
-    private HashSet<string> InboxSnapshot()
-    {
-        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            foreach (var file in new DirectoryInfo(settings.Inbox).EnumerateFiles())
-                if (SupportedExtensions.Contains(file.Extension, StringComparer.OrdinalIgnoreCase))
-                    files.Add(file.Name + "|" + file.Length + "|" + file.LastWriteTimeUtc.Ticks);
+    private bool IsReplacement(FileInfo f) {
+        return f.FullName.StartsWith(Path.Combine(settings.Inbox,"REPLACE")+"\\",StringComparison.OrdinalIgnoreCase);
+    }
+    private bool HasNewInboxFiles() {
+        return InboxFiles().Any(f=>!IsReplacement(f)&&!oldInboxFiles.Contains(FileKey(f)));
+    }
+    private void NoteSortFinished(HashSet<string> attempted=null) {
+        var files=InboxFiles();
+        var live=new HashSet<string>(files.Select(FileKey),StringComparer.OrdinalIgnoreCase);
+        if(attempted==null)oldInboxFiles=live;
+        else {
+            oldInboxFiles.UnionWith(attempted);
+            oldInboxFiles.IntersectWith(live);
+            if(!closing && AutoSort && files.Any(f=>!IsReplacement(f)&&!oldInboxFiles.Contains(FileKey(f))))autoSortTimer.Start();
         }
-        catch (Exception) { }
-        return files;
+        SetInboxCount(files.Count);
     }
 
-    private bool HasNewInboxFiles() { return InboxSnapshot().Any(file => !filesAfterLastSort.Contains(file)); }
-
-    private void NoteSortFinished()
-    {
-        filesAfterLastSort = InboxSnapshot();
-        oldInboxFiles = new HashSet<string>(InboxFiles().Select(FileKey), StringComparer.OrdinalIgnoreCase);
+    private void ToggleSubtitleSync(){
+        try {
+            if(SyncNewSubtitles){ Directory.CreateDirectory(state);File.WriteAllText(SubtitleSyncOffPath,"");}
+            else File.Delete(SubtitleSyncOffPath);
+            SetStatus(SyncNewSubtitles?"Automatic subtitle timing enabled.":"Automatic timing off. Manual sync remains available.",Muted);
+        }catch(Exception e){SetStatus(e.Message,Warning);}
     }
-
     private void ToggleAutoSort()
     {
         try
@@ -417,16 +387,17 @@ internal sealed partial class LibraryWindow
             if (AutoSort) { Directory.CreateDirectory(state); File.WriteAllText(AutoSortOffPath, ""); }
             else File.Delete(AutoSortOffPath);
         }
-        catch (Exception error) { SetStatus(error.Message, Warning); }
-        autoSortItem.Checked = AutoSort;
+        catch (Exception error) { SetStatus(error.Message, Warning); return; }
         WatchInbox();
         SetStatus(AutoSort ? "Files placed in the Inbox are sorted automatically." : "Automatic sorting is off. Use Sort Inbox.", Muted);
     }
 
     private static bool StartsWithWindows()
     {
-        using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
-            return key != null && key.GetValue(StartupValue) != null;
+        try { using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
+            return key != null && key.GetValue(StartupValue) != null; }
+        catch (System.Security.SecurityException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
     }
 
     private void ToggleStartup()
@@ -440,7 +411,6 @@ internal sealed partial class LibraryWindow
             }
         }
         catch (Exception error) { SetStatus(error.Message, Warning); }
-        startupItem.Checked = StartsWithWindows();
     }
 
     // Seconds spent copying dropped files into the Inbox, for the next "Time per stage" log entry.
@@ -448,7 +418,7 @@ internal sealed partial class LibraryWindow
     private readonly Timer jellyfinFollowUp = new Timer { Interval = 45000 };
     private int jellyfinFollowUps;
 
-    // "Time per stage" for the Desktop log, from the app's own clocks and the sorter's "##T|stage|seconds" lines.
+    // "Time per stage" for the application log, from the app's own clocks and the sorter's "##T|stage|seconds" lines.
     private string StageTimes(string output, double jobSeconds, double syncSeconds)
     {
         var parts = new List<string>();
@@ -473,58 +443,15 @@ internal sealed partial class LibraryWindow
         jellyfinFollowUp.Start();
     }
 
-    private NotifyIcon finishingIcon;
-    // The PowerShell run of the current sort or upload, so Quit Now can stop it.
-    internal static volatile System.Diagnostics.Process CurrentJobProcess;
-
-    private void ShowFinishingIcon()
+    internal void ShowFromOtherCopy()
     {
-        if (finishingIcon != null) return;
-        var menu = new ContextMenuStrip { Font = UiFont(10), ShowImageMargin = false };
-        menu.Items.Add("Show Jellyfin Library", null, (sender, args) => ResumeFromTray());
-        menu.Items.Add("Quit Now", null, (sender, args) => QuitNow());
-        finishingIcon = new NotifyIcon { Icon = Icon, Text = "Jellyfin Library - finishing an upload", ContextMenuStrip = menu, Visible = true };
-        finishingIcon.DoubleClick += (sender, args) => ResumeFromTray();
-        finishingIcon.ShowBalloonTip(6000, "Jellyfin Library",
-            "Finishing the current sort or upload, then it closes. Right-click this icon to quit now.", ToolTipIcon.Info);
-    }
-
-    private void HideFinishingIcon()
-    {
-        if (finishingIcon == null) return;
-        finishingIcon.Visible = false;
-        if (finishingIcon.ContextMenuStrip != null) finishingIcon.ContextMenuStrip.Dispose();
-        finishingIcon.Dispose();
-        finishingIcon = null;
-    }
-
-    // Changed their mind: the window comes back and the app keeps running.
-    // Another copy of the app was opened: show this one (and stay open if it was closing after an upload).
-    internal void ShowFromOtherCopy() { ResumeFromTray(); }
-
-    private void ResumeFromTray()
-    {
-        closing = false;
-        AppClosing = false;
-        HideFinishingIcon();
+        if (closing || IsDisposed) return;
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
-        WatchInbox();
     }
 
-    // Stops the running job; files it had not finished stay in the Inbox and are sorted next time.
-    private void QuitNow()
-    {
-        AppLog.Write("Quit Now: the current sort or upload was stopped. Unfinished files stay in the Inbox for the next run.");
-        HideFinishingIcon();
-        var job = CurrentJobProcess;
-        try { if (job != null && !job.HasExited) job.Kill(); } catch (Exception) { }
-        // Normally the job's end closes the app; if anything still holds it, leave anyway after a moment.
-        Task.Delay(5000).ContinueWith(task => Environment.Exit(0));
-    }
-
-    private void OpenDesktopLog()
+    private void OpenLogsFolder()
     {
         try { Directory.CreateDirectory(AppLog.Folder); System.Diagnostics.Process.Start("explorer.exe", Quote(AppLog.Folder)); }
         catch (Exception error) { SetStatus(error.Message, Warning); }
@@ -537,6 +464,7 @@ internal sealed partial class LibraryWindow
         {
             string source = Path.Combine(uploadShare, "setup-log.txt");
             if (!File.Exists(source)) return;
+            Directory.CreateDirectory(AppLog.Folder);
             string target = Path.Combine(AppLog.Folder, "Jellyfin Library - Server Setup Log.txt");
             if (!File.Exists(target) || File.GetLastWriteTimeUtc(source) > File.GetLastWriteTimeUtc(target))
                 File.Copy(source, target, true);
@@ -609,7 +537,7 @@ internal sealed partial class LibraryWindow
             string.Equals(ShareTail(server.UploadShare), ShareTail(imported.UploadShare), StringComparison.OrdinalIgnoreCase)).ToList();
         string newHost = new Uri(imported.UploadShare).Host;
         var sameServer = await Task.Run(() => candidates.FirstOrDefault(server => SameHost(new Uri(server.UploadShare).Host, newHost)));
-        var edit = sameServer ?? NewServer();
+        var edit = sameServer ?? (!settings.Configured && profiles.Servers.Count == 1 ? settings : NewServer());
         imported.Id = edit.Id;
         imported.Name = edit.Name;
         imported.Inbox = edit.Inbox;
@@ -722,3 +650,5 @@ internal sealed partial class LibraryWindow
         }
     }
 }
+
+

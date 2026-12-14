@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Upload,
     [string]$Library,
     [string]$Root,

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
@@ -40,7 +41,7 @@ internal static class Program
             return;
         }
         var showSignal = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, ShowSignal);
-        // Anything unexpected is written to the log on the Desktop before the app reports it.
+        // Anything unexpected is written to the application log before the app reports it.
         Application.ThreadException += (sender, error) => {
             AppLog.Write("Unexpected error", error.Exception.ToString());
             // While the app is closing, errors are only logged: closing never shows an error box.
@@ -68,19 +69,20 @@ internal static class Program
 
 internal sealed partial class LibraryWindow : Form
 {
-    private static readonly Color Canvas = Color.FromArgb(13, 23, 36);
-    private static readonly Color Surface = Color.FromArgb(20, 35, 51);
-    private static readonly Color Raised = Color.FromArgb(29, 48, 65);
+    private static readonly Color Canvas = Color.FromArgb(14, 17, 26);
+    private static readonly Color Surface = Color.FromArgb(24, 29, 43);
+    private static readonly Color Raised = Color.FromArgb(38, 46, 65);
     private static readonly Color Ink = Color.FromArgb(232, 242, 251);
     private static readonly Color Muted = Color.FromArgb(161, 185, 205);
-    private static readonly Color Accent = Color.FromArgb(99, 229, 202);
+    private static readonly Color Accent = Color.FromArgb(125, 213, 255);
     private static readonly Color Warning = Color.FromArgb(255, 203, 132);
     private static readonly Color DropSurface = Color.FromArgb(17, 37, 49);
     private static readonly Color DropHover = Color.FromArgb(22, 58, 67);
     private static readonly Color DropBorder = Color.FromArgb(70, 122, 131);
-    private static readonly string[] SupportedExtensions = {
-        ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg", ".srt", ".ass"
-    };
+    private static readonly string[] SubtitleTypes = {".srt",".ass"};
+    private static readonly string[] SupportedExtensions = new string[] {
+        ".mkv", ".mp4", ".m4v", ".avi", ".mov", ".webm", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg"
+    }.Concat(SubtitleTypes).ToArray();
 
     private readonly string state;
     private readonly string settingsPath;
@@ -96,20 +98,18 @@ internal sealed partial class LibraryWindow : Form
     private readonly RichTextBox output;
     private readonly Panel reportPanel;
     private readonly DataGridView episodeGrid;
-    private readonly ComboBox seriesPicker;
+    private readonly ComboBox seriesPicker, fileFilter;
     private readonly ComboBox seasonPicker;
     private readonly Label episodeCount;
     private List<EpisodeRow> episodeRows = new List<EpisodeRow>();
-    private readonly Label resultTitle;
     private readonly Label status;
     private readonly Button sortButton;
-    private readonly Button reportButton;
-    private readonly Button moviesButton;
-    private readonly Button connectButton;
     private readonly Button setupButton;
     private readonly ThinProgress progress, uploadBar, serverBar;
     private readonly Label sortName, sortDetail, uploadName, uploadDetail, serverName, serverDetail;
     private readonly FlowLayoutPanel tabStrip;
+    private Action<int> changePage;
+    private readonly ContextMenuStrip[] pageMenus = new ContextMenuStrip[4];
     private readonly List<Label> tabs = new List<Label>();
     private int selectedTab;
     private bool reportLoaded, reportPending;
@@ -138,28 +138,28 @@ internal sealed partial class LibraryWindow : Form
             Inbox = Path.Combine(videos, "Inbox"), Shows = Path.Combine(videos, "Shows"),
             Server = SetupSettings.LocalServer, ServerShows = ""
         };
-        Text = "Jellyfin Library";
+        Text = "Jellyfin Library  "+Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Canvas;
         ForeColor = Ink;
         Font = UiFont(11);
         AutoScaleMode = AutoScaleMode.Dpi;
-        MinimumSize = new Size(620, 540);
+        MinimumSize = new Size(860, 660);
         var workArea = Screen.PrimaryScreen.WorkingArea;
-        Size = new Size(Math.Max(620, Math.Min(1080, workArea.Width - 48)),
-            Math.Max(540, Math.Min(760, workArea.Height - 48)));
+        Size = new Size(Math.Max(860, Math.Min(1080, workArea.Width - 48)),
+            Math.Max(660, Math.Min(820, workArea.Height - 48)));
 
         // Layout: header (title, server, settings) · drop zone with the two main actions · what is running now
         // (one line and bar per background job, with the time left) · tabs (Results, Inbox, Log, Subtitles) · status.
         var layout = new TableLayoutPanel {
             Dock = DockStyle.Fill, Padding = new Padding(24, 16, 24, 10), ColumnCount = 1, RowCount = 7
         };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 74));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 78));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 132));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         Controls.Add(layout);
@@ -191,13 +191,12 @@ internal sealed partial class LibraryWindow : Form
         setupButton.Height = 34;
         setupButton.Margin = new Padding(0, 0, 0, 10);
         header.Controls.Add(setupButton, 3, 0);
-        layout.Controls.Add(header, 0, 0);
+        var top = new TableLayoutPanel { Dock=DockStyle.Fill, RowCount=2, ColumnCount=1, Margin=Padding.Empty };
+        top.RowStyles.Add(new RowStyle(SizeType.Absolute,56));
+        top.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        top.Controls.Add(header,0,0);
+        layout.Controls.Add(top,0,0);
 
-        // Kept for the Settings menu (Reconnect Jellyfin, Add Movies, Subtitle report); not shown as buttons.
-        connectButton = ActionButton("Connect", false, 126);
-        reportButton = ActionButton("Subtitles", false, 126);
-        moviesButton = ActionButton("Add Movies", false, 126);
-        resultTitle = LabelFor("", 12, Ink);
 
         var dropZone = new TableLayoutPanel {
             Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Padding = new Padding(18, 14, 14, 14),
@@ -206,7 +205,7 @@ internal sealed partial class LibraryWindow : Form
         dropZone.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         dropZone.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 158));
         dropZone.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 136));
-        var dropLabel = LabelFor("Drop episodes, subtitles, or movies here", 13, Ink);
+        var dropLabel = LabelFor("Drop media here, even from inside ZIP", 13, Ink);
         dropLabel.Font = new Font(dropLabel.Font, FontStyle.Bold);
         dropZone.Controls.Add(dropLabel, 0, 0);
         chooseFilesButton = ActionButton("Choose Files", true, 150);
@@ -221,9 +220,10 @@ internal sealed partial class LibraryWindow : Form
             using (var border = new Pen(dropZone.BackColor == DropHover ? Accent : DropBorder) { DashStyle = DashStyle.Dash })
                 args.Graphics.DrawRectangle(border, 0, 0, dropZone.Width - 1, dropZone.Height - 1);
         };
-        layout.Controls.Add(dropZone, 0, 1);
+        layout.Controls.Add(dropZone, 0, 2);
 
-        layout.Controls.Add(LabelFor("Working now", 9, Muted), 0, 2);
+        var workTitle = LabelFor("Transfer progress", 10, Accent);
+        layout.Controls.Add(workTitle, 0, 3);
         var work = new TableLayoutPanel {
             Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 6, BackColor = Surface,
             Padding = new Padding(14, 8, 14, 8), Margin = new Padding(0, 0, 0, 8)
@@ -256,18 +256,20 @@ internal sealed partial class LibraryWindow : Form
             work.SetColumnSpan(rows[row][2], 2);
             ((ThinProgress)rows[row][2]).Style = ProgressBarStyle.Continuous;
         }
-        layout.Controls.Add(work, 0, 3);
+        layout.Controls.Add(work, 0, 4);
 
         tabStrip = new FlowLayoutPanel {
             Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, Margin = new Padding(0)
         };
-        foreach (string name in new[] { "Results", "Inbox", "Log", "Subtitles" })
+        foreach (string name in new[] { "Transfers", "Inbox", "Activity log", "Subtitles" })
         {
             var tab = new Label {
-                Text = name, AutoSize = false, Width = 104, Height = 36, Font = UiFont(11), ForeColor = Muted,
+                Text = name, AutoSize = false, Width = 122, Height = 39, Font = UiFont(11), ForeColor = Muted,
                 TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand, Margin = new Padding(0, 0, 4, 0)
             };
             int index = tabs.Count;
+            tab.MouseEnter += (sender,args) => { if (selectedTab != index) tab.BackColor = Surface; };
+            tab.MouseLeave += (sender,args) => tab.BackColor = selectedTab == index ? Raised : Canvas;
             tab.Click += async (sender, args) => await OpenTab(index);
             tab.Paint += (sender, args) => {
                 if (index != selectedTab) return;
@@ -276,7 +278,35 @@ internal sealed partial class LibraryWindow : Form
             tabs.Add(tab);
             tabStrip.Controls.Add(tab);
         }
-        layout.Controls.Add(tabStrip, 0, 4);
+        var nav = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0) };
+        var toolsButton = ActionButton("More",false,166);
+        toolsButton.Dock = DockStyle.Right;
+        toolsButton.Margin = new Padding(0);
+        var toolsHost = new Panel { Dock = DockStyle.Right, Width = 166, Padding = new Padding(0,0,0,19) };
+        toolsHost.Controls.Add(toolsButton);
+        nav.Controls.Add(tabStrip);
+        nav.Controls.Add(toolsHost);
+        layout.Controls.Add(nav, 0, 1);
+        for(int k=0;k<4;k++) pageMenus[k] = new ContextMenuStrip { Font = UiFont(10), ShowImageMargin = false };
+        toolsButton.Click += (sender,args) => {
+            if(!running) pageMenus[selectedTab].Show(toolsButton,new Point(toolsButton.Width,toolsButton.Height),ToolStripDropDownDirection.BelowLeft);
+        };
+        Disposed += (sender,args) => { foreach(var m in pageMenus) m.Dispose(); };
+        changePage = index => {
+            layout.SuspendLayout();
+            bool home = index == 0;
+            float scale = nav.Height > 0 ? nav.Height / 58f : 1f;
+            dropZone.Visible = work.Visible = workTitle.Visible = home;
+            layout.RowStyles[2].Height = home ? 78*scale : 0;
+            layout.RowStyles[3].Height = home ? 28*scale : 0;
+            layout.RowStyles[4].Height = home ? 132*scale : 0;
+            toolsButton.Text = new[] { "Import options", "Inbox options", "Log files", "Sync options" }[index] + "  ▾";
+            toolsButton.Enabled = !running;
+            layout.ResumeLayout(true);
+        };
+        setupButton.EnabledChanged += (sender,args) => toolsButton.Enabled = setupButton.Enabled;
+        tabs[0].BackColor = Raised;
+        toolsButton.Text = "Import options  ▾";
 
         var content = new Panel { Dock = DockStyle.Fill, BackColor = Surface, Padding = new Padding(12), Margin = new Padding(0) };
         output = new RichTextBox {
@@ -298,36 +328,66 @@ internal sealed partial class LibraryWindow : Form
             Dock = DockStyle.Top, Height = 42, FlowDirection = FlowDirection.LeftToRight,
             WrapContents = false, Padding = new Padding(0, 3, 0, 0)
         };
-        seriesPicker = FilterBox(162);
+        seriesPicker = FilterBox(360);
+        seriesPicker.DropDownWidth=480;
         seriesPicker.AccessibleName = "Filter by series";
-        seasonPicker = FilterBox(113);
+        seasonPicker = FilterBox(133);
         seasonPicker.AccessibleName = "Filter by season";
         episodeCount = LabelFor("", 9, Muted);
         episodeCount.Dock = DockStyle.None;
-        episodeCount.Size = new Size(153, 28);
-        var refreshReport = ActionButton("Check Again", false, 130);
+        episodeCount.Size = new Size(100, 28);
+        episodeCount.Margin = new Padding(14, 0, 0, 0);
+        fileFilter = FilterBox(142);
+        fileFilter.Items.AddRange(new object[] { "All episodes", "SRT / ASS", "Missing files", "Not indexed" });
+        fileFilter.SelectedIndex = 0;
+        fileFilter.AccessibleName = "Filter by subtitle file";
+        fileFilter.SelectedIndexChanged += (sender,args) => ShowEpisodes();
+        var refreshReport = ActionButton("Refresh", false, 95);
         refreshReport.Height = 30;
         refreshReport.Margin = new Padding(8, 0, 0, 0);
         refreshReport.Click += async (sender, args) => await CheckSubtitles();
         filters.Controls.Add(seriesPicker);
         filters.Controls.Add(seasonPicker);
-        filters.Controls.Add(episodeCount);
+        filters.Controls.Add(fileFilter);
         filters.Controls.Add(refreshReport);
-        // Re-times the selected episodes' subtitles to their video's audio (alass), on the server.
-        var syncSelected = ActionButton("Sync Selected", false, 140);
+        var syncSelected = ActionButton("Sync Selected", true, 132);
         syncSelected.Height = 30;
         syncSelected.Margin = new Padding(8, 0, 0, 0);
         filters.Controls.Add(syncSelected);
+        filters.Controls.Add(episodeCount);
+        filters.Resize += (sender,args) => episodeCount.Visible = seriesPicker.SelectedIndex>0 && filters.ClientSize.Width >= syncSelected.Right + 115;
         episodeGrid = EpisodeGrid();
         episodeGrid.AccessibleName = "Subtitle report";
         episodeGrid.MultiSelect = true;
+        syncSelected.Enabled = false;
+        episodeGrid.SelectionChanged += (sender,args) => {
+            int count = episodeGrid.SelectedRows.Cast<DataGridViewRow>().Count(row => row.Tag != null);
+            syncSelected.Enabled = count > 0;
+            episodeCount.Text = count > 0 ? count + " selected" : episodeGrid.Rows.Count + " episodes";
+        };
         syncSelected.Click += async (sender, args) => {
             var picked = episodeGrid.SelectedRows.Cast<DataGridViewRow>().Select(row => row.Tag as string)
                 .Where(path => !string.IsNullOrEmpty(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            if (picked.Count == 0) { SetStatus("Select the episodes whose subtitles should be synced (Ctrl or Shift for several).", Muted); return; }
+            if (picked.Count == 0) { SetStatus("Select episodes with external SRT or ASS files. Ctrl or Shift selects several.", Muted); return; }
+            if (picked.Count != episodeGrid.SelectedRows.Count &&
+                MessageBox.Show(this, "Only " + picked.Count + " selected episodes have SRT or ASS files. Continue with those episodes?", "Subtitle timing", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
             if (running) { SetStatus("Sync waits until the current job ends; try again then.", Muted); return; }
-            await RunJob(false, syncVideos: picked);
+            if (ChooseTiming(picked.Count)) await RunJob(false, syncVideos: picked);
         };
+        var prompt = LabelFor("Choose a series to view its seasons and subtitles.",12,Muted);
+        prompt.TextAlign = ContentAlignment.MiddleCenter;
+        reportPanel.Controls.Add(prompt);
+        Action updateSeriesView = () => {
+            bool active = seriesPicker.SelectedIndex > 0;
+            prompt.Text = seriesPicker.Items.Count<=1 ? "No series found. Refresh to check again." : "Choose a series to view its seasons and subtitles.";
+            prompt.Visible = !active;
+            seriesPicker.Width = active ? 170 : 360;
+            seasonPicker.Visible = fileFilter.Visible = syncSelected.Visible = episodeGrid.Visible = active;
+            episodeCount.Visible = active && filters.ClientSize.Width >= syncSelected.Right + 115;
+            fileFilter.SelectedIndex = 0;
+        };
+        seriesPicker.SelectedIndexChanged += (sender,args) => updateSeriesView();
+        updateSeriesView();
         reportPanel.Controls.Add(episodeGrid);
         reportPanel.Controls.Add(filters);
         content.Controls.Add(reportPanel);
@@ -346,33 +406,61 @@ internal sealed partial class LibraryWindow : Form
         menu.Items.Add("Add Server", null, (sender, args) => Configure(NewServer()));
         menu.Items.Add("Edit Destination", null, (sender, args) => Configure());
         menu.Items.Add("Connected Services", null, (sender, args) => OpenServices());
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Open Inbox Folder", null, (sender, args) => OpenInbox());
-        menu.Items.Add("Open Diagnostic Log", null, (sender, args) => OpenDiagnosticLog());
-        menu.Items.Add("Retry UNFOUND Now", null, async (sender, args) => await RunJob(false, "", null, false, false, true));
-        menu.Items.Add("Check All Episode Titles", null, async (sender, args) => await RunJob(false, "", null, true));
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Add Movies", null, async (sender, args) => { if (!running) await ChooseMovies(); });
+        pageMenus[1].Items.Add("Open Inbox Folder", null, (sender, args) => OpenInbox());
+        pageMenus[2].Items.Add("Open Diagnostic Log", null, (sender, args) => OpenDiagnosticLog());
+        pageMenus[1].Items.Add("Retry UNFOUND Now", null, async (sender, args) => await RunJob(false, "", null, false, false, true));
+        pageMenus[0].Items.Add("Check All Episode Titles", null, async (sender, args) => await RunJob(false, "", null, true));
+        pageMenus[0].Items.Add("Add Movies", null, async (sender, args) => { if (!running) await ChooseMovies(); });
         menu.Items.Add("Reconnect Jellyfin", null, (sender, args) => { if (!running) Connect(); });
+        menu.Items.Add("Storage and backups",null,(sender,args)=>ShowStorage());
+        pageMenus[2].Items.Add("Retry service updates",null,async (sender,args)=>await RetryServices());
+        pageMenus[3].Items.Add("Scan entire library",null,async(sender,args)=>await RunJob(true,fullReport:true));
         SetUpAutomation(menu);
+        var switches = new TableLayoutPanel { Dock=DockStyle.Fill, Margin=new Padding(0,0,0,16), ColumnCount=3, RowCount=1 };
+        var hints = new ToolTip();
+        Disposed += (s,e) => hints.Dispose();
+        Action<int,string,Func<bool>,Action,string> addSwitch = (column,caption,read,change,hint) => {
+            switches.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.333f));
+            var toggle = new QuickSwitch(caption) { Dock=DockStyle.Fill, Checked=read(),
+                Margin=new Padding(column==0?0:5,0,column==2?0:5,0) };
+            hints.SetToolTip(toggle,hint);
+            toggle.Click += (s,e) => { if(!running) change(); toggle.Checked=read(); };
+
+            switches.Controls.Add(toggle,column,0);
+        };
+        addSwitch(0,"Auto-sync subtitles",()=>SyncNewSubtitles,ToggleSubtitleSync,"Align new subtitle files during import. Manual sync is always available.");
+        addSwitch(1,"Auto-sort inbox",()=>AutoSort,ToggleAutoSort,"Sort new files when they arrive in the Inbox.");
+        addSwitch(2,"Start with Windows",StartsWithWindows,ToggleStartup,"Launch Jellyfin Library minimized when you sign in.");
+        setupButton.EnabledChanged += (s,e) => switches.Enabled=setupButton.Enabled;
+        top.Controls.Add(switches,0,1);
+        pageMenus[3].Items.Add("How to sync", null, (sender,args) => MessageBox.Show(this,
+            "Select episodes with SRT or ASS files. Use Ctrl or Shift to select several.\n\nChoose Sync Selected, then Preview to check timing without saving. Return to Subtitles and choose Apply to save.\n\nFor manual offsets, +1000 ms shows lines one second later. Undo last change restores a matching backup.",
+            "Subtitle timing", MessageBoxButtons.OK, MessageBoxIcon.Information));
         Disposed += (sender, args) => menu.Dispose();
         setupButton.Click += (sender, args) => menu.Show(setupButton, new Point(setupButton.Width, setupButton.Height), ToolStripDropDownDirection.BelowLeft);
         chooseFilesButton.Click += async (sender, args) => await ChooseFiles();
-        moviesButton.Click += async (sender, args) => await ChooseMovies();
         sortButton.Click += async (sender, args) => await RunJob(false, includeOld: true);
-        reportButton.Click += async (sender, args) => await RunJob(true);
-        connectButton.Click += (sender, args) => Connect();
         serverPicker.SelectedIndexChanged += (sender, args) => SelectServer();
-        seriesPicker.SelectedIndexChanged += (sender, args) => UpdateSeasonFilter();
+        seriesPicker.SelectedIndexChanged += async (sender, args) => {
+            if(loadingSeries)return;
+            var choice=seriesPicker.SelectedItem as SeriesChoice;
+            if(choice!=null){
+                episodeRows.Clear();UpdateSeasonFilter();
+                if(!running) await RunJob(true,series:choice);
+            }else UpdateSeasonFilter();
+        };
         seasonPicker.SelectedIndexChanged += (sender, args) => ShowEpisodes();
-        Shown += (sender, args) => { LoadSettings(); StartAutomation(); };
+        Shown += (sender, args) => {
+            LoadSettings();
+            StartAutomation();
+        };
 
-        foreach (Control target in new Control[] { this, header, dropZone, dropLabel, chooseFilesButton, sortButton, content, output, logView, reportPanel, episodeGrid })
+        foreach (Control target in new Control[] { this, header, dropZone, dropLabel, chooseFilesButton, sortButton, content, output, logView, reportPanel, episodeGrid, inboxGrid })
         {
             target.AllowDrop = true;
             bool inDropZone = target == dropZone || target == dropLabel || target == chooseFilesButton;
             DragEventHandler setDropEffect = (sender, args) => {
-                args.Effect = !running && args.Data.GetDataPresent(DataFormats.FileDrop) &&
+                args.Effect = !running && CanImportDrop(args.Data) &&
                     (args.AllowedEffect & DragDropEffects.Copy) != 0 ? DragDropEffects.Copy : DragDropEffects.None;
                 if (inDropZone) dropZone.BackColor = args.Effect == DragDropEffects.Copy ? DropHover : DropSurface;
             };
@@ -381,23 +469,66 @@ internal sealed partial class LibraryWindow : Form
             target.DragLeave += (sender, args) => dropZone.BackColor = DropSurface;
             target.DragDrop += async (sender, args) => {
                 dropZone.BackColor = DropSurface;
-                var files = args.Data.GetData(DataFormats.FileDrop) as string[];
-                if (files != null) await ImportDroppedFiles(files);
+                args.Effect = DragDropEffects.None;
+                if (running || (args.AllowedEffect & DragDropEffects.Copy) == 0 || (!configured && !Configure())) return;
+                using (var batch = new ArchiveDrop()) {
+                    try {
+                        SetBusy(true);
+                        SetStatus("Reading dropped files...", Muted);
+                        string[] files;
+                        try {
+                            files = batch.Read(args.Data, string.IsNullOrEmpty(settings.Shows));
+                        } finally { SetBusy(false); }
+                        if (files.Length == 0) throw new IOException("Select supported videos or SRT / ASS subtitles inside the ZIP.");
+                        args.Effect = DragDropEffects.Copy;
+                        await ImportDroppedFiles(files);
+                    } catch (Exception error) {
+                        SetStatus("Import failed: " + error.Message, Warning);
+                    }
+                }
             };
         }
         FormClosing += (sender, args) => {
             // No new automatic sorts once closing starts.
             closing = true;
             AppClosing = true;
+            StopWorkers();
             autoSortTimer.Stop();
+            serverQueueTimer.Stop();
+            lockRetry.Stop();
+            jellyfinFollowUp.Stop();
             if (inboxWatcher != null) inboxWatcher.EnableRaisingEvents = false;
-            if (!running || args.CloseReason == CloseReason.WindowsShutDown) return;
-            // A sort or upload in progress finishes out of sight, with an icon by the clock; the app then exits
-            // by itself (see SetBusy). The icon can bring the window back or quit at once.
-            args.Cancel = true;
-            Hide();
-            ShowFinishingIcon();
         };
+    }
+
+    private sealed class QuickSwitch : CheckBox
+    {
+        public QuickSwitch(string caption)
+        {
+            Text=AccessibleName=caption; AutoCheck=false; AutoSize=false; Cursor=Cursors.Hand;
+            Font=UiFont(10); DoubleBuffered=true; TabStop=true;
+            SetStyle(ControlStyles.ResizeRedraw,true);
+            CheckedChanged += (s,e) => Invalidate();
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            g.Clear(Enabled && ClientRectangle.Contains(PointToClient(Cursor.Position)) ? Raised : Surface);
+            int h=Math.Max(16,(int)(Height*.41)), w=h*2, x=Width-w-12, y=(Height-h)/2;
+            Color tint=Checked?Accent:Color.FromArgb(95,108,132);
+            using(var b=new SolidBrush(Enabled?tint:Muted)){
+                g.FillEllipse(b,x,y,h,h);g.FillRectangle(b,x+h/2,y,w-h,h);g.FillEllipse(b,x+w-h,y,h,h);
+            }
+            using(var dot=new SolidBrush(Checked?Canvas:Ink)) g.FillEllipse(dot, x+(Checked?w-h:0)+3,y+3,h-6,h-6);
+            var flags=TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.EndEllipsis;
+            int label=TextRenderer.MeasureText("OFF",Font).Width+3;
+            TextRenderer.DrawText(g,Text,Font,new Rectangle(9,0,x-label-12,Height),Enabled?Ink:Muted,flags);
+            TextRenderer.DrawText(g,Checked?"ON":"OFF",Font,new Rectangle(x-label-4,0,label,Height),Checked&&Enabled?Accent:Muted,flags|TextFormatFlags.HorizontalCenter);
+            if(Focused) ControlPaint.DrawFocusRectangle(g,new Rectangle(2,2,Width-4,Height-4),Ink,Surface);
+        }
+        protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);Invalidate();}
+        protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);Invalidate();}
     }
 
     internal static Font UiFont(float size)
@@ -477,7 +608,6 @@ internal sealed partial class LibraryWindow : Form
         string root = settings.Movies;
         if (running || !Directory.Exists(root)) { SetStatus("The Movies folder is unavailable. Open its share in File Explorer.", Warning); return; }
         SetBusy(true);
-        resultTitle.Text = "Movie Imports";
         SetStatus("Copying movies to " + settings.Name + "…", Muted);
         try
         {
@@ -589,16 +719,12 @@ internal sealed partial class LibraryWindow : Form
         using (var dialog = new JellyfinLogin(settings.Server, SessionPath()))
         {
             if (dialog.ShowDialog(this) != DialogResult.OK) return false;
-            UpdateConnectionButton();
+            
             SetStatus("Connected to " + settings.Name + ".", Accent);
             return true;
         }
     }
 
-    private void UpdateConnectionButton()
-    {
-        connectButton.Text = configured && File.Exists(SessionPath()) ? "Reconnect" : "Connect";
-    }
 
     private void LoadSettings()
     {
@@ -606,6 +732,11 @@ internal sealed partial class LibraryWindow : Form
         profiles = new ServerProfiles { ActiveId = settings.Id, Servers = new List<SetupSettings> { settings } };
         try
         {
+            string preset = Path.Combine(Application.StartupPath,"FirstInbox.txt");
+            if (!File.Exists(settingsPath) && !File.Exists(legacySettingsPath) && File.Exists(preset)) {
+                string path = File.ReadAllText(preset).Trim();
+                if (Directory.Exists(path) && Path.IsPathRooted(path)) settings.Inbox = path;
+            }
             if (File.Exists(settingsPath))
             {
                 profilesSnapshot = File.ReadAllText(settingsPath);
@@ -648,6 +779,12 @@ internal sealed partial class LibraryWindow : Form
 
     private void UpdateDestination()
     {
+        SetInboxCount(0);
+        reportLoaded = false;
+        episodeRows = new List<EpisodeRow>();
+        episodeGrid.Rows.Clear();
+        seriesPicker.Items.Clear();
+        seasonPicker.Items.Clear();
         configured = settings.Configured;
         selectingServer = true;
         try
@@ -657,11 +794,11 @@ internal sealed partial class LibraryWindow : Form
             serverPicker.SelectedItem = settings;
         }
         finally { selectingServer = false; }
-        resultTitle.Text = "Activity";
-        ShowText(configured ? "Your import results will appear here." : "Select Settings > Connect to Server to set up your server.");
-        UpdateConnectionButton();
+        ShowText(configured ? "Choose files or drop them here to start. You can follow each transfer on this page." : "Select Settings > Connect to Server to set up your server.");
+        
         SetBusy(false);
         SetStatus(configured ? "Ready for " + settings.Name : "Set up a destination to get started.", Muted);
+        if(configured)NoteSortFinished();
         WatchInbox();
     }
 
@@ -670,7 +807,12 @@ internal sealed partial class LibraryWindow : Form
         var selected = serverPicker.SelectedItem as SetupSettings;
         if (selectingServer || selected == null || selected.Id == settings.Id) return;
         // The picker stays enabled during a job (a disabled one loses the dark style); a choice made then is undone.
-        if (running) { UpdateDestination(); return; }
+        if (running) {
+            selectingServer = true;
+            try { serverPicker.SelectedItem = settings; }
+            finally { selectingServer = false; }
+            return;
+        }
         if (!selected.Configured)
         {
             if (!Configure(selected)) UpdateDestination();
@@ -699,7 +841,7 @@ internal sealed partial class LibraryWindow : Form
             UpdateDestination();
             if (dialog.Session != null)
             {
-                try { SaveSession(SessionPath(), dialog.Session); UpdateConnectionButton(); }
+                try { SaveSession(SessionPath(), dialog.Session);  }
                 catch (IOException) { SetStatus("Destination saved. Select Connect to save your Jellyfin sign-in.", Warning); }
                 catch (UnauthorizedAccessException) { SetStatus("Destination saved. Select Connect to save your Jellyfin sign-in.", Warning); }
             }
@@ -913,12 +1055,79 @@ internal sealed partial class LibraryWindow : Form
         return BundledScript("ProtectedTransfer", "protected-transfer");
     }
 
-    // alass (subtitle sync, GPL-3, github.com/kaegi/alass), bundled in the app and written next to the scripts.
-    private string BundledAlass()
+    private string timingMode = "Automatic", timingTrack = "Arabic";
+    private int timingDelay;
+    private bool timingPreview;
+    private bool ChooseTiming(int count)
     {
-        try { return BundledScript("Alass", "alass-cli", ".exe"); }
-        catch (Exception) { return null; }
+        if (timingMode == "Undo last change") timingMode = "Automatic";
+        using (var window = new Form {
+            Text = "Subtitle timing", BackColor = Canvas, ForeColor = Ink, Font = UiFont(10),
+            StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false,
+            AutoScaleMode = AutoScaleMode.Dpi, FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false, MinimizeBox = false, ClientSize = new Size(496, 342)
+        })
+        {
+            var summary = LabelFor(count + (count == 1 ? " episode selected" : " episodes selected"), 14, Accent);
+            var explanation = LabelFor("", 10, Muted);
+            var languages = FilterBox(280);
+            languages.Items.AddRange(new object[] { "Arabic", "English", "All" });
+            languages.SelectedItem = timingTrack;
+            var method = FilterBox(280);
+            method.Items.AddRange(new object[] { "Automatic", "Manual offset", "Undo last change" });
+            method.SelectedItem = timingMode;
+            var shift = new NumericUpDown { Minimum = -180000, Maximum = 180000, Increment = 50,
+                Value = timingDelay, BackColor = Raised, ForeColor = Ink, Font = UiFont(12), BorderStyle = BorderStyle.FixedSingle };
+            var back = ActionButton("Cancel", false, 102);
+            var preview = ActionButton("Preview", false, 120);
+            var apply = ActionButton("Apply", true, 130);
+            var offsetLabel = LabelFor("Offset (ms)", 10, Ink);
+            Action<Control,int,int,int,int> place = (control,x,y,w,h) => {
+                control.Dock = DockStyle.None;
+                control.SetBounds(x,y,w,h);
+                window.Controls.Add(control);
+            };
+            place(summary,24,15,440,34);
+            place(LabelFor("Language",10,Ink),24,66,140,30);
+            place(languages,175,66,295,30);
+            place(LabelFor("Timing",10,Ink),24,111,140,30);
+            place(method,175,111,295,30);
+            place(offsetLabel,24,156,140,30);
+            place(shift,175,156,295,30);
+            place(explanation,24,192,448,70);
+            place(back,24,277,102,40);
+            place(preview,208,277,120,40);
+            place(apply,340,277,130,40);
+            Action update = () => {
+                bool manual = method.SelectedIndex == 1, undo = method.SelectedIndex == 2;
+                shift.Visible = offsetLabel.Visible = manual;
+                explanation.Top = manual ? 192 : 151;
+                window.ClientSize = new Size(496, manual ? 342 : 294);
+                back.Top = preview.Top = apply.Top = manual ? 277 : 229;
+                preview.Enabled = !undo && (!manual || shift.Value != 0);
+                apply.Enabled = !manual || shift.Value != 0;
+                apply.Text = undo ? "Restore" : "Apply";
+                explanation.Text = manual ? "Positive values show lines later. Negative values show them earlier. Preview checks the video bounds without saving."
+                    : undo ? "Restore the matching backup for each selected file. Files changed outside this app are skipped."
+                    : "Uses an embedded text track first, then audio. Uncertain matches are skipped. Preview shows the proposed timing without saving.";
+            };
+            method.SelectedIndexChanged += (s,e) => update();
+            shift.ValueChanged += (s,e) => update();
+            update();
+            preview.DialogResult = DialogResult.Yes;
+            apply.DialogResult = DialogResult.OK;
+            back.DialogResult = DialogResult.Cancel;
+            window.CancelButton = back;
+            var choice = window.ShowDialog(this);
+            if (choice != DialogResult.Yes && choice != DialogResult.OK) return false;
+            timingMode = (string)method.SelectedItem;
+            timingTrack = (string)languages.SelectedItem;
+            timingDelay = (int)shift.Value;
+            timingPreview = choice == DialogResult.Yes;
+            return true;
+        }
     }
+
 
     private string BundledScript(string resourceName, string fileName, string extension = ".ps1")
     {
@@ -941,7 +1150,6 @@ internal sealed partial class LibraryWindow : Form
         if (string.IsNullOrEmpty(settings.Shows)) { await ImportMovies(paths); return; }
         SetBusy(true);
         SetStatus("Preparing files for " + settings.Name + "…", Muted);
-        resultTitle.Text = "Sort Results · " + settings.Name;
         ShowText("Preparing " + paths.Length + (paths.Length == 1 ? " file…" : " files…"));
         var messages = new List<string>();
         var staged = new List<string>();
@@ -1061,7 +1269,7 @@ internal sealed partial class LibraryWindow : Form
             BackColor = Surface, ForeColor = Ink, SelectionBackColor = Raised, SelectionForeColor = Ink,
             Font = UiFont(11), Alignment = DataGridViewContentAlignment.MiddleLeft, Padding = new Padding(7, 0, 7, 0)
         };
-        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(23, 39, 56);
+        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(28, 34, 49);
         grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Series", HeaderText = "Series", FillWeight = 23, MinimumWidth = 110 });
         grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Number", HeaderText = "Episode", FillWeight = 15, MinimumWidth = 83 });
         grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Title", HeaderText = "Title", FillWeight = 42, MinimumWidth = 150 });
@@ -1070,16 +1278,41 @@ internal sealed partial class LibraryWindow : Form
         return grid;
     }
 
-    private void LoadReport(string response)
+    private bool loadingSeries;
+    private sealed class SeriesChoice {
+        public string Name { get;set; }
+        public string Id { get;set; }
+        public string Library { get;set; }
+        public string Folder { get;set; }
+        public bool Duplicate;
+        public override string ToString(){return Duplicate ? Name+" · "+Folder+" · "+Id.Substring(0,6) : Name;}
+    }
+    private void LoadReport(string response,SeriesChoice requested=null)
     {
-        var serializer = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+        var serializer = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
         var result = serializer.Deserialize<ReportData>(response.Trim());
+        if(result!=null && result.Catalog!=null){
+            loadingSeries=true;
+            try{
+                episodeRows.Clear();episodeGrid.Rows.Clear();
+                seriesPicker.Items.Clear();seriesPicker.Items.Add("Choose a series");
+                foreach(var group in result.Catalog.GroupBy(x=>x.Name,StringComparer.CurrentCultureIgnoreCase).OrderBy(x=>x.Key)){
+                    foreach(var show in group){show.Duplicate=group.Count()>1;seriesPicker.Items.Add(show);}
+                }
+                seriesPicker.SelectedIndex=0;
+                UpdateSeasonFilter();reportLoaded=true;SelectTab(3);
+            }finally{loadingSeries=false;}
+            return;
+        }
         if (result == null || result.Rows == null) throw new InvalidOperationException("Unable to read the scan results.");
         episodeRows = result.Rows.OrderBy(row => row.Series, StringComparer.CurrentCultureIgnoreCase)
             .ThenBy(row => row.Season ?? int.MaxValue).ThenBy(row => row.Number, StringComparer.OrdinalIgnoreCase).ToList();
+        if(requested!=null){
+            UpdateSeasonFilter();reportLoaded=true;SelectTab(3);ShowEpisodes();return;
+        }
         string selected = seriesPicker.SelectedIndex > 0 ? seriesPicker.SelectedItem.ToString() : null;
         seriesPicker.Items.Clear();
-        seriesPicker.Items.Add("All Series");
+        seriesPicker.Items.Add("Choose a series");
         foreach (string series in episodeRows.Select(row => row.Series).Distinct(StringComparer.CurrentCultureIgnoreCase))
             seriesPicker.Items.Add(series);
         seriesPicker.SelectedIndex = selected != null && seriesPicker.Items.Contains(selected) ? seriesPicker.Items.IndexOf(selected) : 0;
@@ -1090,7 +1323,8 @@ internal sealed partial class LibraryWindow : Form
 
     private IEnumerable<EpisodeRow> SelectedSeries()
     {
-        return seriesPicker.SelectedIndex <= 0 ? episodeRows :
+        if(seriesPicker.SelectedItem is SeriesChoice)return episodeRows;
+        return seriesPicker.SelectedIndex <= 0 ? Enumerable.Empty<EpisodeRow>() :
             episodeRows.Where(row => string.Equals(row.Series, seriesPicker.SelectedItem.ToString(), StringComparison.CurrentCultureIgnoreCase));
     }
 
@@ -1106,26 +1340,32 @@ internal sealed partial class LibraryWindow : Form
     private void ShowEpisodes()
     {
         var selected = seasonPicker.SelectedItem as SeasonOption;
-        var rows = SelectedSeries().Where(row => selected == null || row.Season == selected.Number).ToList();
+        var rows = SelectedSeries().Where(row => selected == null || row.Season == selected.Number)
+            .Where(row => fileFilter.SelectedIndex == 0 || (fileFilter.SelectedIndex == 1 && row.Sidecars != null && row.Sidecars.Length > 0)
+                || (fileFilter.SelectedIndex == 2 && !row.External) || (fileFilter.SelectedIndex == 3 && row.HasUnindexedFile)).ToList();
         episodeGrid.SuspendLayout();
         episodeGrid.Rows.Clear();
         episodeGrid.Columns["Series"].Visible = seriesPicker.SelectedIndex <= 0;
         foreach (EpisodeRow episode in rows)
         {
             int index = episodeGrid.Rows.Add(episode.Series, episode.Number, episode.Title, SubtitleLabel(episode));
-            episodeGrid.Rows[index].Tag = episode.VideoPath;
+            episodeGrid.Rows[index].Tag = episode.Sidecars != null && episode.Sidecars.Length > 0 ? episode.VideoPath : null;
+            episodeGrid.Rows[index].Cells["Subtitles"].ToolTipText = SubtitleLabel(episode);
+            if (episodeGrid.Rows[index].Tag != null) episodeGrid.Rows[index].Cells["Subtitles"].Style.ForeColor = Accent;
             episodeGrid.Rows[index].Cells["Title"].ToolTipText = episode.Title;
             if (episode.AbsoluteNumber.HasValue)
                 episodeGrid.Rows[index].Cells["Number"].ToolTipText = "Absolute episode number: " + episode.AbsoluteNumber.Value;
         }
         episodeGrid.ClearSelection();
         episodeGrid.ResumeLayout();
-        episodeCount.Text = rows.Count == 0 ? "No missing subtitles" : rows.Count + (rows.Count == 1 ? " episode" : " episodes");
+        episodeCount.Text = rows.Count == 0 ? "No matches" : rows.Count + (rows.Count == 1 ? " episode" : " episodes");
     }
 
     private static string SubtitleLabel(EpisodeRow row)
     {
-        if (row.HasUnindexedFile) return "File not indexed";
+        if (row.Sidecars != null && row.Sidecars.Length > 0)
+            return string.Join(", ", row.Sidecars) + (row.HasUnindexedFile ? " (unindexed)" : "");
+        if (row.External) return "Other external";
         if (!row.HasEmbedded) return "No subtitles";
         var languages = new List<string>();
         foreach (string code in row.Embedded ?? new string[0])
@@ -1149,6 +1389,7 @@ internal sealed partial class LibraryWindow : Form
 
     private sealed class ReportData
     {
+        public SeriesChoice[] Catalog {get;set;}
         public EpisodeRow[] Rows { get; set; }
     }
 
@@ -1162,6 +1403,8 @@ internal sealed partial class LibraryWindow : Form
         public string[] Embedded { get; set; }
         public bool HasEmbedded { get; set; }
         public bool HasUnindexedFile { get; set; }
+        public bool External { get; set; }
+        public string[] Sidecars { get; set; }
         public string VideoPath { get; set; }
     }
 
@@ -1188,6 +1431,7 @@ internal sealed partial class LibraryWindow : Form
             int.TryParse(parts[3], out total);
             if (!int.TryParse(parts[4], out percent)) percent = -1;
             string stage = parts[1];
+            SetStatus(stage + (total > 0 ? "  " + current + " / " + total : "") + "   " + parts[5], Muted);
             if (total > 0) { progressCurrent = current; progressTotal = total; }
             // Upload steps belong to the file being sorted, so its "3 of 12" stays; other stages have their own count.
             else if (stage != "Uploading" && stage != "Saving on the server") progressCurrent = progressTotal = 0;
@@ -1205,7 +1449,7 @@ internal sealed partial class LibraryWindow : Form
             }
             // The first row shows the job itself: sorting with "12 of 27 · about 1 min left", or any other step.
             sortName.Text = stage == "Sorting" ? "Sorting" : stage;
-            if (stage == "Sorting" && progressTotal > 0)
+            if ((stage == "Sorting" || stage == "Checking subtitle timing") && progressTotal > 0)
             {
                 if (progressCurrent <= 1 || sortStarted == DateTime.MinValue) sortStarted = DateTime.UtcNow;
                 double done = Math.Max(0, progressCurrent - 1);
@@ -1272,14 +1516,10 @@ internal sealed partial class LibraryWindow : Form
     private void SetBusy(bool busy)
     {
         running = busy;
-        if (!busy && closing && !IsDisposed)
-        {
-            // The window was closed while this operation ran: exit now that it is done.
-            BeginInvoke((Action)Close);
-            return;
-        }
-        sortButton.Enabled = reportButton.Enabled = !busy && (!configured || !string.IsNullOrEmpty(settings.Shows));
-        moviesButton.Enabled = connectButton.Enabled = setupButton.Enabled = chooseFilesButton.Enabled = !busy;
+        seriesPicker.Enabled = !busy;
+        if (closing || IsDisposed) return;
+        sortButton.Enabled = !busy && (!configured || !string.IsNullOrEmpty(settings.Shows));
+        setupButton.Enabled = chooseFilesButton.Enabled = !busy;
         lastLiveFile = null;
         progressCurrent = progressTotal = 0;
         sortStarted = uploadSampleAt = DateTime.MinValue;
@@ -1316,13 +1556,13 @@ internal sealed partial class LibraryWindow : Form
     {
         SelectTab(index);
         if (index == 1) RefreshInbox();
-        if (index == 3 && !reportLoaded) await CheckSubtitles();
+        if (index == 3 && !reportLoaded && !running) await RunJob(true);
     }
 
     // The subtitle check; during a sort it is queued and runs as soon as the sort ends.
     private async Task CheckSubtitles()
     {
-        if (!running) { await RunJob(true); return; }
+        if (!running) { await RunJob(true,series:seriesPicker.SelectedItem as SeriesChoice); return; }
         reportPending = true;
         episodeCount.Text = "Checks after this sort";
     }
@@ -1330,20 +1570,21 @@ internal sealed partial class LibraryWindow : Form
     private void SelectTab(int index)
     {
         selectedTab = index;
+        if(changePage != null) changePage(index);
         output.Visible = index == 0;
         inboxPanel.Visible = index == 1;
         logView.Visible = index == 2;
         reportPanel.Visible = index == 3;
         Control shown = index == 0 ? output : index == 1 ? inboxPanel : index == 2 ? (Control)logView : reportPanel;
         shown.BringToFront();
-        for (int i = 0; i < tabs.Count; i++) { tabs[i].ForeColor = i == index ? Ink : Muted; tabs[i].Invalidate(); }
+        for (int i = 0; i < tabs.Count; i++) { tabs[i].BackColor = i == index ? Raised : Canvas; tabs[i].ForeColor = i == index ? Accent : Muted; tabs[i].Invalidate(); }
     }
 
     // The Log tab shows this session only (user, 2026-12-05): it starts empty when the app opens and gets each
-    // entry as it is written. Earlier sessions stay in the logs folder (Settings > Open Logs Folder).
+    // entry as it is written. Earlier sessions stay in the logs folder (Activity log > Log files > Open Logs Folder).
     private void LoadLogView()
     {
-        AppendLog("Session started " + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + ". Earlier logs: Settings > Open Logs Folder.");
+        AppendLog("Session started " + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + ". Earlier logs: Activity log > Log files > Open Logs Folder.");
     }
 
     private void AppendLog(string text)
@@ -1357,7 +1598,7 @@ internal sealed partial class LibraryWindow : Form
     // quiet: a background follow-up (Jellyfin refresh) that leaves the results on screen as they are.
     // includeOld: also sort the files left in the Inbox from before (the user agreed, or pressed Sort Inbox).
     private async Task RunJob(bool report, string notes = "", List<string> readyFiles = null, bool fullTitleScan = false, bool quiet = false,
-        bool retryUnfound = false, bool includeOld = false, List<string> onlyFiles = null, List<string> syncVideos = null)
+        bool retryUnfound = false, bool includeOld = false, List<string> onlyFiles = null, List<string> syncVideos = null, SeriesChoice series=null,bool fullReport=false)
     {
         if (running || (!configured && !Configure())) return;
         if (!Directory.Exists(settings.Inbox) || !Directory.Exists(settings.Shows))
@@ -1365,17 +1606,18 @@ internal sealed partial class LibraryWindow : Form
             if (!quiet) SetStatus("The Inbox or TV library folder is unavailable. Check the paths and server connection.", Warning);
             return;
         }
+        var attempted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (report && !File.Exists(SessionPath()) && !Connect()) return;
         SetBusy(true);
         if (!quiet)
         {
-            resultTitle.Text = (report ? "Subtitle Report" : "Sort Results") + " · " + settings.Name;
-            ShowText(report ? "Checking for missing subtitles…" : "Sorting files from the Inbox…");
+            ShowText(report ? "Checking subtitle tracks…" : syncVideos != null ? "Checking subtitle timing…" : "Sorting files from the Inbox…");
         }
-        SetStatus((quiet ? "Updating Jellyfin for " : report ? "Checking subtitles on " : "Sorting files to ") + settings.Name + "…", Muted);
+        SetStatus((quiet ? "Updating Jellyfin for " : report || syncVideos != null ? "Checking subtitles on " : "Sorting files to ") + settings.Name + "…", Muted);
         try
         {
             string parameters = report ? " -NoOpen -Structured" : " -IntervalSeconds 2 -RunForSeconds 8 -Report -Refresh -NoPrompt";
+            if(report && !fullReport)parameters+=series==null?" -ListSeries":" -SeriesId "+Literal(series.Id)+" -LibraryId "+Literal(series.Library);
             if (report && settings.OtherShows.Count > 0)
                 parameters += " -OtherLibraries " + Literal(new JavaScriptSerializer().Serialize(settings.OtherShows));
             string profileState = ProfileState(settings);
@@ -1384,17 +1626,17 @@ internal sealed partial class LibraryWindow : Form
             ServiceSync serviceSync = null;
             if (report)
             {
-                using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("SubtitleReport"))
-                using (var reader = new StreamReader(resource, Encoding.UTF8))
-                    entry = "{\n" + reader.ReadToEnd() + "\n}";
+                entry = Literal(BundledScript("SubtitleReport", "subtitle-report"));
             }
             else
             {
                 entry = Literal(BundledSorter());
+                if(syncVideos==null){
                 serviceSync = new ServiceSync(profileState, settings.Shows, settings.Server, settings.ServerShows, SessionPath(),
                     settings.OtherShows.Select(library => new[] { library.Shows, library.ServerShows }));
                 string events = serviceSync.CreateEventPath();
                 if (events != null) parameters += " -IntegrationEventsFile " + Literal(events);
+                }
                 if (!string.IsNullOrEmpty(settings.UploadShare))
                     parameters += " -UploadShare " + Literal(settings.UploadShare) + " -TransferScript " + Literal(BundledTransfer());
                 parameters += " -ShowsLabel " + Literal(settings.ShowsLabel) + " -ProgressLines";
@@ -1405,23 +1647,32 @@ internal sealed partial class LibraryWindow : Form
                 if (fullTitleScan) parameters += " -FullTitleScan";
                 if (retryUnfound) parameters += " -RetryUnfound";
                 string skipList = Path.Combine(profileState, "skip-files.txt");
-                // onlyFiles (Inbox tab, Sort Selected): every other Inbox file is skipped this time.
-                // syncVideos (Subtitles tab, Sync Selected): no Inbox file is sorted, only those episodes' subtitles synced.
-                var skip = syncVideos != null ? InboxFiles().Select(file => file.FullName).ToList()
-                    : onlyFiles != null
-                    ? InboxFiles().Select(file => file.FullName).Where(path => !onlyFiles.Contains(path, StringComparer.OrdinalIgnoreCase)).ToList()
-                    : includeOld ? new List<string>() : OldInboxFilesNow();
-                File.WriteAllLines(skipList, skip, new UTF8Encoding(false));
-                parameters += " -SkipList " + Literal(skipList);
-                // Subtitles are timed to their episode's audio with the bundled alass (new ones always; listed ones on request).
-                // Settings > Sync Subtitles to Audio off: new subtitles go up as they are (Sync Selected still syncs).
-                string alass = syncVideos != null || SyncNewSubtitles ? BundledAlass() : null;
-                if (alass != null) parameters += " -AlassPath " + Literal(alass);
+                if(syncVideos==null){
+                    var files=InboxFiles();
+                    var selected=onlyFiles==null?null:new HashSet<string>(onlyFiles,StringComparer.OrdinalIgnoreCase);
+                    foreach(var file in files){
+                        string key=FileKey(file);
+                        if(selected!=null ? selected.Contains(file.FullName) : includeOld || (!IsReplacement(file)&&!oldInboxFiles.Contains(key)))attempted.Add(key);
+                    }
+                    if(selected!=null){
+                        string scope=Path.Combine(profileState,"selected-files.txt");
+                        File.WriteAllLines(scope,attempted,new UTF8Encoding(false));
+                        parameters+=" -OnlyList "+Literal(scope);
+                    }else if(!includeOld){
+                        File.WriteAllLines(skipList,OldInboxFilesNow(),new UTF8Encoding(false));
+                        parameters+=" -ManualReplace -SkipList "+Literal(skipList);
+                    }
+                }
+                if (syncVideos != null || SyncNewSubtitles)
+                    parameters += " -TimingPath " + Literal(BundledScript("SubtitleTiming", "SubtitleTiming", ".dll"));
                 if (syncVideos != null)
                 {
                     string syncList = Path.Combine(profileState, "sync-videos.txt");
                     File.WriteAllLines(syncList, syncVideos, new UTF8Encoding(false));
-                    parameters += " -SyncList " + Literal(syncList);
+                    parameters += " -SyncList " + Literal(syncList) + " -Track " + Literal(timingTrack);
+                    if (timingPreview) parameters += " -PreviewOnly";
+                    if (timingMode == "Manual offset") parameters += " -DelayMs " + timingDelay.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    if (timingMode == "Undo last change") parameters += " -UndoTiming";
                 }
                 if (settings.OtherShows.Count > 0)
                     parameters += " -OtherLibraries " + Literal(new JavaScriptSerializer().Serialize(settings.OtherShows));
@@ -1437,7 +1688,7 @@ internal sealed partial class LibraryWindow : Form
             double jobSeconds = jobClock.Elapsed.TotalSeconds;
             if (!report)
             {
-                // The Desktop log gets this sort's results and the matching lines of the diagnostic log.
+                // The application log gets this sort's results and the matching lines of the diagnostic log.
                 string details = FormatSortOutput(response.Output, response.Errors);
                 try
                 {
@@ -1450,7 +1701,7 @@ internal sealed partial class LibraryWindow : Form
                         }
                 }
                 catch (IOException) { }
-                // The Desktop log keeps problems only (see ProblemLines).
+                // The application log keeps problems only (see ProblemLines).
                 string problems = ProblemLines(details);
                 // Every sort gets its own file; the quiet Jellyfin follow-up only when something went wrong.
                 if (!quiet || problems.Length > 0 || response.Code != 0)
@@ -1460,27 +1711,34 @@ internal sealed partial class LibraryWindow : Form
             }
             else if (response.Code != 0) AppLog.Write("Subtitle report failed on " + settings.Name, FormatSortOutput(response.Output, response.Errors));
             var syncClock = Stopwatch.StartNew();
-            if (serviceSync != null)
+            if (serviceSync != null && syncVideos == null)
             {
                 SetStatus("Syncing connected services…", Muted);
                 using (var client = ServiceConnections.MakeClient())
                 {
                     string updates = await serviceSync.Notify(client);
+                    AppendLog("Services | "+(String.IsNullOrWhiteSpace(updates)?"No service changes pending or reported.":updates));
                     if (!string.IsNullOrEmpty(updates))
                         notes = string.Join(Environment.NewLine, new[] { notes, updates }.Where(line => line.Length > 0));
                 }
             }
+            if (!report && syncVideos == null && !quiet) reportLoaded = false;
+            if(!report && syncVideos==null && !quiet)AppendLog(StageTimes(response.Output,jobSeconds,syncClock.Elapsed.TotalSeconds));
             if (!report && !quiet) stagingSeconds = 0;
-            if (report && response.Code == 0) LoadReport(response.Output);
+            if (report && response.Code == 0) LoadReport(response.Output,series);
             else if (!quiet) ShowText(string.Join(Environment.NewLine,
                 new[] { notes, FormatSortOutput(response.Output, response.Errors) }.Where(line => line.Length > 0)));
 
             string combined = response.Output + response.Errors;
-            if (!report) RecordInboxReasons(response.Output);
-            if (combined.Contains("sign-in is needed once") || combined.Contains("401") || combined.Contains("403"))
+            if (!report && syncVideos == null) RecordInboxReasons(response.Output);
+            if (combined.Contains("sign-in is needed once") || System.Text.RegularExpressions.Regex.IsMatch(response.Errors, @"(?i)(?:HTTP|status code|response)\D{0,15}(401|403)\b|\((401|403)\)"))
                 SetStatus("Select Connect Jellyfin to renew your server session.", Warning);
             else if (response.Code != 0)
                 SetStatus("The operation failed. See the details above.", Warning);
+            else if (combined.Contains("Review needed.") || combined.Contains("No unique matching"))
+                SetStatus("Some files need review. See Transfers for details.", Warning);
+            else if (syncVideos != null)
+                SetStatus(timingPreview ? "Preview complete. No subtitle files changed." : "Subtitle job complete. See Transfers for each file.", Accent);
             else if (combined.Contains("metadata refresh is pending"))
                 SetStatus("The Jellyfin update is still pending. See the details above.", Warning);
             else if (combined.Contains("still waiting for Jellyfin"))
@@ -1493,7 +1751,7 @@ internal sealed partial class LibraryWindow : Form
             else
                 SetStatus(report ? "Subtitle report updated." :
                     quiet ? "Jellyfin updated for " + settings.Name + "." : "Inbox scan complete for " + settings.Name + ".", Accent);
-            if (!report) ScheduleJellyfinFollowUp(combined.Contains("still waiting for Jellyfin"));
+            if (!report && syncVideos == null) ScheduleJellyfinFollowUp(combined.Contains("still waiting for Jellyfin"));
         }
         catch (Exception error)
         {
@@ -1512,12 +1770,12 @@ internal sealed partial class LibraryWindow : Form
                 sortLocked = false;
                 if (!closing && AutoSort && ++lockRetries <= 3) lockRetry.Start();
             }
-            else if (!report)
+            else if (!report && syncVideos == null)
             {
                 lockRetries = 0;
                 // Files a sort leaves behind (an upload that failed, a file still being copied) become old files:
                 // automatic sorts leave them alone until the user agrees to sort them.
-                NoteSortFinished();
+                NoteSortFinished(attempted);
             }
             // A subtitle check asked for during the sort runs now.
             if (!report && reportPending && !closing)
@@ -1557,7 +1815,7 @@ internal sealed partial class LibraryWindow : Form
         var lines = new List<string>();
         foreach (string text in output.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
         {
-            // Stage timings ("##T|stage|seconds") go to the Desktop log only (see StageTimes).
+            // Stage timings ("##T|stage|seconds") go to the application log only (see StageTimes).
             if (text.StartsWith("##T|", StringComparison.Ordinal)) continue;
             if (text.StartsWith("Imported ", StringComparison.Ordinal) && !text.StartsWith("Imported subtitle ", StringComparison.Ordinal))
                 lines.Add("Imported episode " + text.Substring(9));
@@ -1572,6 +1830,67 @@ internal sealed partial class LibraryWindow : Form
     }
 
     // Runs PowerShell and hands each output line to onLine as it arrives (on a worker thread).
+    // Only our worker processes and their descendants belong to this job.
+    private static readonly object workerLock = new object();
+    private static IntPtr workerJob;
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool SetInformationJobObject(IntPtr job, int type, IntPtr data, int size);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    private static void StopWorkers()
+    {
+        lock (workerLock) {
+            if (workerJob != IntPtr.Zero) CloseHandle(workerJob);
+            workerJob = IntPtr.Zero;
+        }
+    }
+
+    private static void StartWorker(Process process)
+    {
+        lock (workerLock) {
+            if (AppClosing) throw new OperationCanceledException();
+            if (workerJob == IntPtr.Zero) {
+                // JOBOBJECT_EXTENDED_LIMIT_INFORMATION, BasicLimitInformation.LimitFlags
+                int size = IntPtr.Size == 8 ? 144 : 112;
+                IntPtr data = Marshal.AllocHGlobal(size);
+                try {
+                    Marshal.Copy(new byte[size], 0, data, size);
+                    Marshal.WriteInt32(data, 16, 0x2000); // KILL_ON_JOB_CLOSE
+                    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+                    if (job == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+                    if (!SetInformationJobObject(job, 9, data, size)) {
+                        var error = new System.ComponentModel.Win32Exception();
+                        CloseHandle(job);
+                        throw error;
+                    }
+                    workerJob = job;
+                } finally { Marshal.FreeHGlobal(data); }
+            }
+            // The encoded command waits for assignment before starting any children.
+            process.StartInfo.RedirectStandardInput = true;
+            process.Start();
+            try {
+                if (!AssignProcessToJobObject(workerJob, process.Handle))
+                    throw new System.ComponentModel.Win32Exception();
+                using (var input = process.StandardInput) input.WriteLine("run");
+            } catch {
+                try { process.Kill(); } catch {}
+                throw;
+            }
+        }
+    }
+
+    private static string WorkerCommand(string command)
+    {
+        return Convert.ToBase64String(Encoding.Unicode.GetBytes(
+            "if ([Console]::ReadLine() -ne 'run') { exit 1 }\n" + command));
+    }
+
     private static JobResult RunPowerShell(string command, Action<string> onLine)
     {
         if (onLine == null) return RunPowerShell(command);
@@ -1580,7 +1899,7 @@ internal sealed partial class LibraryWindow : Form
         var start = new ProcessStartInfo {
             FileName = Path.Combine(windows, system, @"WindowsPowerShell\v1.0\powershell.exe"),
             Arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -EncodedCommand " +
-                Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
+                WorkerCommand(command),
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
             RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
@@ -1594,9 +1913,7 @@ internal sealed partial class LibraryWindow : Form
                     lock (output) output.AppendLine(args.Data);
                 try { onLine(args.Data); } catch (Exception) { }
             };
-            process.Start();
-            CurrentJobProcess = process;
-            try
+            StartWorker(process);
             {
                 Task<string> stderr = process.StandardError.ReadToEndAsync();
                 process.BeginOutputReadLine();
@@ -1605,7 +1922,6 @@ internal sealed partial class LibraryWindow : Form
                 lock (output)
                     return new JobResult(process.ExitCode, output.ToString(), ReadPowerShellErrors(stderr.GetAwaiter().GetResult()));
             }
-            finally { CurrentJobProcess = null; }
         }
     }
 
@@ -1616,21 +1932,19 @@ internal sealed partial class LibraryWindow : Form
         var start = new ProcessStartInfo {
             FileName = Path.Combine(windows, system, @"WindowsPowerShell\v1.0\powershell.exe"),
             Arguments = "-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -EncodedCommand " +
-                Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
+                WorkerCommand(command),
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
             RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
-        using (var process = Process.Start(start))
+        using (var process = new Process { StartInfo = start })
         {
-            CurrentJobProcess = process;
-            try
+            StartWorker(process);
             {
                 Task<string> stdout = process.StandardOutput.ReadToEndAsync();
                 Task<string> stderr = process.StandardError.ReadToEndAsync();
                 process.WaitForExit();
                 return new JobResult(process.ExitCode, stdout.GetAwaiter().GetResult(), ReadPowerShellErrors(stderr.GetAwaiter().GetResult()));
             }
-            finally { CurrentJobProcess = null; }
         }
     }
 
@@ -2244,3 +2558,5 @@ internal sealed class DarkComboBox : ComboBox
         }
     }
 }
+
+

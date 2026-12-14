@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$Inbox,
     [Parameter(Mandatory = $true)][string]$Shows,
     [Parameter(Mandatory = $true)][string]$StateDirectory,
@@ -27,14 +27,24 @@ param(
     # Tries the files in UNFOUND again now instead of waiting for the 6-hour retry.
     [switch]$RetryUnfound,
     # Files left in the Inbox from before that the user has not agreed to sort: this run leaves them alone.
+    [string]$OnlyList,
+    [switch]$ManualReplace,
     [string]$SkipList,
-    # alass-cli.exe: new subtitles are timed to their episode's audio before they are placed.
-    [string]$AlassPath,
+    [string]$TimingPath,
+    [switch]$PreviewOnly,
+    [switch]$UndoTiming,
+    [ValidateRange(-180000,180000)][int]$DelayMs=0,
+    [ValidateSet('All','Arabic','English')][string]$Track='All',
     # A list of episode videos whose subtitles already in the library are synced again (Subtitles tab).
     [string]$SyncList
 )
 
 $ErrorActionPreference = 'Stop'
+if ($TimingPath) {
+    Add-Type -Path $TimingPath
+    [SubtitleTiming]::CacheDirectory = Join-Path $StateDirectory 'TimingCache'
+}
+if ($SyncList -and -not $TimingPath) { throw 'Timing component is missing.' }
 # Dot-sourcing binds the upload script's own parameters here too, so the shared -ProgressLines switch is kept.
 if ($UploadShare) {
     $keepProgressLines = [bool]$ProgressLines
@@ -60,6 +70,14 @@ $uploadQueue = New-Object 'System.Collections.Generic.List[object]'
 $readyFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 if ($ReadyList -and (Test-Path -LiteralPath $ReadyList -PathType Leaf)) {
     foreach ($line in Get-Content -LiteralPath $ReadyList -Encoding UTF8) { if ($line) { [void]$readyFiles.Add($line.Trim()) } }
+}
+$allowed = @{}
+if ($OnlyList) {
+    foreach ($key in [IO.File]::ReadAllLines($OnlyList)) {
+        $fields=$key.Split('|')
+        if ($fields.Count -ne 3) { throw 'Invalid selection record.' }
+        $allowed[$fields[0]]=$key
+    }
 }
 $skipFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 if ($SkipList -and (Test-Path -LiteralPath $SkipList -PathType Leaf)) {
@@ -107,7 +125,7 @@ if (-not (Test-Path -LiteralPath $ffprobe -PathType Leaf)) {
     if ($command) { $ffprobe = $command.Source }
 }
 $episodePatterns = @(
-    '^(?<title>.*?)\bS(?<season>\d{1,2})[ ._-]*E(?<episode>\d{1,4})(?<tail>.*)$',
+    '^(?<title>.*?)(?<![\p{L}\d])S(?<season>\d{1,2})[ ._-]*E(?<episode>\d{1,4})(?<tail>.*)$',
     '^(?<title>.*?)(?<![\p{L}\d])(?<season>\d{1,2})x(?<episode>\d{1,4})(?<tail>.*)$',
     '^(?<title>.*?)(?<![\p{L}\d])(?:Episode|Ep)[ ._-]*(?<episode>\d{1,4})(?<tail>.*)$',
     '^(?<title>.+?)\s+-\s+(?<episode>\d{1,3})(?<tail>.*)$',
@@ -256,7 +274,8 @@ function Get-EpisodeIdentity([System.IO.FileInfo]$File, [string]$Name = $File.Ba
         if ($stem -notmatch $pattern) { continue }
         $parsed = $Matches
         # A range, decimal number, or multi-episode marker needs explicit handling.
-        if ($parsed.tail -match '^(?:\d|\.\d{1,2}(?=$|[ ._\[])|\s*[-\u2013\u2014&+~]\s*(?:S\d{1,2}E|E)?\d|\s*E\d)') { return }
+        $sonarrNumber = $parsed.ContainsKey('season') -and $parsed.tail -match '^\s+-\s+\d{3,4}\s+-\s+'
+        if (-not $sonarrNumber -and $parsed.tail -match '^(?:\d|\.\d{1,2}(?=$|[ ._\[])|\s*[-\u2013\u2014&+~]\s*(?:S\d{1,2}E|E)?\d|\s*E\d)') { return }
         $title = Get-SeriesName $parsed.title
         $season = 1
         $hasSeason = $parsed.ContainsKey('season')
@@ -269,7 +288,7 @@ function Get-EpisodeIdentity([System.IO.FileInfo]$File, [string]$Name = $File.Ba
         }
         $folder = $File.Directory
         if ($folder.FullName -notin @($Inbox,$unfound,$replaceFolder) -and $folder.Name -match '^(?:Season\s*|S)(\d{1,2})$') {
-            if ($parsed.ContainsKey('season') -and $season -ne [int]$Matches[1]) { return }
+            if ($hasSeason -and $season -ne [int]$Matches[1]) { return }
             if (-not $parsed.ContainsKey('season') -and $season -ne 1 -and $season -ne [int]$Matches[1]) { return }
             $season = [int]$Matches[1]
             $folder = $folder.Parent
@@ -363,8 +382,28 @@ function Complete-QueuedUploads {
                 foreach ($asset in $entry.Assets) { Remove-Item -LiteralPath $asset.File -ErrorAction SilentlyContinue }
                 continue
             }
-            # The dropped original remains in place. Remove the local Inbox copy only after verification.
-            try { [IO.File]::Delete($entry.Source) } catch { Write-Host "Inbox copy kept: $($entry.Source)" }
+            # Quarantine the exact file before validating it. Never remove a later arrival at the same path.
+            $held = Join-Path ([IO.Path]::GetDirectoryName($entry.Source)) ('.verify-'+[guid]::NewGuid().ToString('N')+'.incoming')
+            try {
+                [IO.File]::Move($entry.Source,$held)
+                $info = Get-Item -Force -LiteralPath $held
+                if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+                    "$($info.Length)|$($info.LastWriteTimeUtc.Ticks)|$($info.CreationTimeUtc.Ticks)" -ne $entry.Snapshot) { throw 'Source changed during upload.' }
+                Write-ProgressLine 'Verifying upload' 0 0 -1 $entry.Name
+                $guard=[IO.File]::Open($held,'Open','Read','Read')
+                try {
+                    if ((Get-ContentHash $held) -ne (Get-ContentHash $entry.Item.Target)) { throw 'Published content differs.' }
+                } finally { $guard.Dispose() }
+                [IO.File]::Delete($held)
+            } catch {
+                $why=$_.Exception.Message
+                if([IO.File]::Exists($held)) {
+                    try { [IO.File]::Move($held,$entry.Source) } catch { $why+=" Preserved at $held" }
+                }
+                foreach ($asset in $entry.Assets) { Remove-Item -LiteralPath $asset.File -ErrorAction SilentlyContinue }
+                $problems.Add("$($entry.Name) - Review needed. $why")
+                continue
+            }
             Complete-ImportEntry $entry
             foreach ($asset in $entry.Assets) {
                 try {
@@ -385,6 +424,8 @@ function Complete-QueuedUploads {
 function Move-MediaFile([string]$Source, [string]$Destination, $Entry) {
     if ($UploadShare -and $Destination.StartsWith("$Shows\", 'OrdinalIgnoreCase')) {
         $replace = if ($Entry -and $Entry.PSObject.Properties['Replace']) { $Entry.Replace } else { '' }
+        $inputInfo=Get-Item -LiteralPath $Source
+        $Entry | Add-Member -NotePropertyName Snapshot -NotePropertyValue "$($inputInfo.Length)|$($inputInfo.LastWriteTimeUtc.Ticks)|$($inputInfo.CreationTimeUtc.Ticks)"
         $Entry.Item = Start-ProtectedUpload $UploadShare $libraryLabel $Shows $Source $Destination $replace
         $uploadQueue.Add($Entry)
         return
@@ -953,10 +994,14 @@ function Import-Episode([System.IO.FileInfo]$File, $Identity) {
     $episodeCopies = @(if (Test-Path -LiteralPath $seasonPath -PathType Container) { Get-ListedItems $seasonPath | Where-Object {
         $_.Extension -in $videoExtensions -and $_.BaseName -match $duplicatePattern
     } })
-    # The server already holds this very file (same size), for example published after an earlier upload
-    # timed out: it is there, so the Inbox copy goes instead of being sent again.
+    # Size only identifies candidates. Verify bytes before removing an Inbox copy.
     $sameCopy = $episodeCopies | Where-Object { $_.Length -eq $File.Length } | Select-Object -First 1
     if ($sameCopy -and -not $File.FullName.StartsWith("$(Join-Path $Inbox 'REPLACE')\", 'OrdinalIgnoreCase')) {
+        Write-ProgressLine 'Verifying duplicate' 0 0 -1 $File.Name
+        if (($sameCopy.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-ContentHash $File.FullName) -ne (Get-ContentHash $sameCopy.FullName)) {
+            return Move-AlreadyThere $File 'Same size but unverified or different content. Compare both versions.'
+        }
         Write-Diagnostic "  Found show folder; the same file is already on the server: $($sameCopy.Name)"
         return Remove-AlreadyThere $File "Episode already exists: $($sameCopy.Name) (the same file)."
     }
@@ -974,8 +1019,6 @@ function Import-Episode([System.IO.FileInfo]$File, $Identity) {
         $better = if ($UploadShare -and -not $twoPart) { Compare-VideoQuality $File.FullName $existingEpisode.FullName }
         if (-not $better) {
             $why = "Episode already exists: $title $episodeName$(if ($script:lastQualityNote) { " ($script:lastQualityNote)" })."
-            # Deleted only when the server's copy is known to be as good; if a quality could not be read, it is kept.
-            if ($script:lastQualityNote -like 'not better:*') { return Remove-AlreadyThere $File $why }
             return Move-AlreadyThere $File $why
         }
         Write-Diagnostic "  Better quality than the server's copy ($better): it replaces $($existingEpisode.Name)."
@@ -1009,13 +1052,13 @@ function Import-Episode([System.IO.FileInfo]$File, $Identity) {
 # The language of a subtitle whose name has none, from the letters of its text: Arabic, Japanese, Korean,
 # Chinese, Russian, Hebrew, Thai, Greek. Latin text is English when common English words make up a good part
 # of it; otherwise (and when nothing can be read) Arabic, the language most subtitles here are in.
-function Get-SubtitleLanguage([string]$Path) {
+function Get-SubtitleLanguage([string]$Path, [string]$Fallback='ar') {
     try {
         $bytes = [IO.File]::ReadAllBytes($Path)
         $text = [Text.Encoding]::UTF8.GetString($bytes)
         # Not UTF-8: the Arabic Windows code page is the usual other encoding for these subtitles.
         if ($text.Contains([char]0xFFFD)) { $text = [Text.Encoding]::GetEncoding(1256).GetString($bytes) }
-    } catch { return 'ar' }
+    } catch { return $Fallback }
     # Spoken lines only: ASS "Dialogue:" text after the 9th comma, without {\tags}; SRT lines that are not numbers or times.
     $all = $text -split "`r?`n"
     $dialogue = @($all | Where-Object { $_ -match '^Dialogue:' })
@@ -1044,7 +1087,7 @@ function Get-SubtitleLanguage([string]$Path) {
         $common = @($words | Where-Object { $_ -in 'the','you','and','is','to','it','that','what','of','this','are','i','me','we','not','your' }).Count
         if ($common / $words.Count -ge 0.12) { return 'en' }
     }
-    return 'ar'
+    return $Fallback
 }
 
 function Import-Subtitle([System.IO.FileInfo]$File) {
@@ -1086,12 +1129,15 @@ function Import-Subtitle([System.IO.FileInfo]$File) {
     })
     $videos = @()
     if ($absolute) {
+        # A range or title number is not evidence for a single episode.
         # Sonarr anime names carry the absolute number as "… - 106 - …". It is checked first because
         # TVmaze's seasons can differ from Sonarr's, and its SxxEyy could name another episode in the library.
         $videos = @(foreach ($season in $allSeasons) {
             Get-ListedItems $season.FullName | Where-Object {
                 -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-                    $_.Extension -in $videoExtensions -and (Test-AbsoluteNumber $_.BaseName $absolute)
+                    $_.Extension -in $videoExtensions -and
+                $_.BaseName -match ('(?:^|\s-\s)0*{0}(?=\s-\s|$)' -f $absolute) -and
+                $_.BaseName -notmatch '\s-\s\d{1,4}-\d{1,4}(?:\s-\s|$)'
             }
         })
         Write-Diagnostic "  Looked for absolute number $absolute in all season folders: $($videos.Count) matching video(s)"
@@ -1100,6 +1146,12 @@ function Import-Subtitle([System.IO.FileInfo]$File) {
             return Move-UnmatchedSubtitle $File 'A unique matching episode video was not found. See the diagnostic log.'
         }
         if ($videos.Count -eq 0) {
+            $multi = @(foreach ($season in $allSeasons) {
+                Get-ListedItems $season.FullName | Where-Object {
+                    $_.Extension -in $videoExtensions -and (Test-AbsoluteNumber $_.BaseName $absolute)
+                }
+            })
+            if ($multi.Count) { return Move-UnmatchedSubtitle $File 'Multi-episode video. A single subtitle cannot be assigned safely.' }
             $resolved = Resolve-EpisodeSeason $identity
             if (-not $resolved) {
                 Write-Diagnostic "  Result: UNFOUND. No video carries absolute number $absolute, and TVmaze could not turn it into a season and episode."
@@ -1110,10 +1162,10 @@ function Import-Subtitle([System.IO.FileInfo]$File) {
         }
     }
     if ($videos.Count -eq 0) {
-        $seasonPattern = '^Season\s+0*{0}$' -f $identity.Season
+        $seasonPattern = '^(?:Season\s*|S)0*{0}$' -f $identity.Season
         $seasons = @($allSeasons | Where-Object { $_.Name -match $seasonPattern })
         # A range is "E05-06", "E05-E06" or "E05 & 06"; Sonarr's " - 005 - " after the episode is its absolute number.
-        $episodeToken = 'S0*{0}E0*{1}(?!\d|E\d|-\s*E?\d|\s*[&+]\s*E?\d)' -f $identity.Season, $identity.Episode
+        $episodeToken = '(?:S0*{0}[ ._-]*E|0*{0}x)0*{1}(?!\d|E\d|-\s*E?\d|\s*[&+]\s*E?\d)' -f $identity.Season, $identity.Episode
         $episodePattern = '(?:^|[^\p{L}\d])' + $episodeToken
         $videos = @(foreach ($season in $seasons) {
             Get-ListedItems $season.FullName | Where-Object {
@@ -1139,6 +1191,12 @@ function Import-Subtitle([System.IO.FileInfo]$File) {
         return Move-UnmatchedSubtitle $File 'A unique matching episode video was not found. See the diagnostic log.'
     }
     $video = $videos[0]
+    if ($stem -match '(?i)S\d{1,2}E\d{1,4}\s+-\s+(\d{3,4})\s+-\s+') {
+        $requestedAbsolute = [int]$Matches[1]
+        if ($video.BaseName -match '(?i)S\d{1,2}E\d{1,4}\s+-\s+(\d{3,4})\s+-\s+' -and [int]$Matches[1] -ne $requestedAbsolute) {
+            return Move-UnmatchedSubtitle $File 'Season and absolute episode numbers disagree.'
+        }
+    }
     # Its video is being replaced in this sort: the subtitle follows the new video's name.
     if ($replacedInPass.ContainsKey($video.FullName)) { $video = [IO.FileInfo]$replacedInPass[$video.FullName] }
     Write-Diagnostic "  Matched video: $($video.Directory.Name)\$($video.Name)"
@@ -1154,233 +1212,152 @@ function Import-Subtitle([System.IO.FileInfo]$File) {
     $destination = Join-Path $video.DirectoryName ($name + $File.Extension.ToLowerInvariant())
     # Subtitles saved before languages were added to names (Video.ass) count as this one already being there.
     $untagged = Join-Path $video.DirectoryName ($video.BaseName + $File.Extension.ToLowerInvariant())
-    if ($language -and (Test-Path -LiteralPath $untagged)) { $destination = $untagged }
+    if ($language -and (Test-Path -LiteralPath $untagged) -and -not (Test-Path -LiteralPath $destination) -and
+        -not ((Get-Item -LiteralPath $untagged -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        (Get-SubtitleLanguage $untagged 'und') -eq $language) { $destination = $untagged }
     if (-not $queuedInPass.Add("subtitle|$destination")) {
         return Move-AlreadyThere $File 'Another subtitle for this episode and language is in the same batch.'
     }
+    if ($video.BaseName -match '\s-\s0*\d{1,4}-0*\d{1,4}(?:\s-\s|$)|S\d+E\d+(?:E\d+|\s*[&+]\s*E?\d+|-\s*E?\d+|\s+-\s+E\d+)') {
+        return Move-UnmatchedSubtitle $File 'Multi-episode file. Match manually.'
+    }
     if (Test-Path -LiteralPath $destination) {
-        # Both parts of a two-part file share one subtitle name: kept aside (never deleted), as it cannot be placed.
-        if ($video.BaseName -match '\s-\s0*\d{1,4}-0*\d{1,4}\s-\s') {
-            return Move-AlreadyThere $File 'The episode is in a two-part video file that already has a subtitle in this language.'
-        }
-        # (User, 2026-12-05) A subtitle added for an episode and language that already has one always takes its
-        # place, even an identical one: it is synced and replaces the server's. If the server cannot do that yet, it
-        # stays in the Inbox.
-        if ($File.Extension -eq '.ass') { Repair-AssHeader $File.FullName }
-        return Add-SubtitleImport 'Replace' $video $File $destination $seriesFolder
+        if ((Get-Item -LiteralPath $destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe subtitle destination.' }
+        return Add-TimedSubtitle $video $File $destination $seriesFolder $true
     }
-    if ($File.Extension -eq '.ass') { Repair-AssHeader $File.FullName }
-    return Add-SubtitleImport 'New' $video $File $destination $seriesFolder
+    return Add-TimedSubtitle $video $File $destination $seriesFolder $false
 }
 
-# Times a subtitle to its video's audio with alass (fixes a delay, and jumps such as an intro or an ad break).
-# Returns a short note of the shift, or $null when it could not (the subtitle is then used as it is).
-function Invoke-Alass([string]$VideoPath, [string]$SubtitlePath, [string]$OutputPath) {
-    $job = Start-AlassJob $VideoPath $SubtitlePath $OutputPath
-    if (-not $job) { return $null }
-    return Get-AlassResult $job
+# Analyze a copy. Backups are associated with the destination and the exact bytes written.
+function Get-TrackFiles($Video) {
+    $files = @(Get-ListedItems $Video.DirectoryName)
+    $others = @($files | Where-Object { $_.Extension -in $videoExtensions -and $_.FullName -ne $Video.FullName })
+    foreach ($sub in $files) {
+        if ($sub.Extension -notin $subtitleExtensions -or $sub.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+            -not $sub.Name.StartsWith($Video.BaseName + '.', 'OrdinalIgnoreCase')) { continue }
+        $tail = $sub.BaseName.Substring($Video.BaseName.Length)
+        if ($tail -and $tail -notmatch '^(?:\.[a-z]{2,3}(?:-[a-z0-9]{2,8})?|\.(?:default|forced|foreign|sdh|cc|hi))+$') { continue }
+        if ($Track -eq 'Arabic' -and $tail -notmatch '\.ara?(?:[-.]|$)' -and ($tail -match '\.(?!sdh\b|cc\b|hi\b)[a-z]{2,3}(?:[-.]|$)' -or (Get-SubtitleLanguage $sub.FullName 'und') -ne 'ar')) { continue }
+        if ($Track -eq 'English' -and $tail -notmatch '\.eng?(?:[-.]|$)' -and ($tail -match '\.(?!sdh\b|cc\b|hi\b)[a-z]{2,3}(?:[-.]|$)' -or (Get-SubtitleLanguage $sub.FullName 'und') -ne 'en')) { continue }
+        if (@($others | Where-Object { $_.BaseName.Length -ge $Video.BaseName.Length -and $sub.Name.StartsWith($_.BaseName + '.', 'OrdinalIgnoreCase') }).Count) { continue }
+        $sub
+    }
 }
 
-# Starts alass in the background and returns at once (several subtitles are synced at the same time).
-function Start-AlassJob([string]$VideoPath, [string]$SubtitlePath, [string]$OutputPath) {
-    if (-not $AlassPath -or -not (Test-Path -LiteralPath $AlassPath -PathType Leaf)) { return $null }
-    if (Test-Path -LiteralPath $ffmpeg -PathType Leaf) { $env:ALASS_FFMPEG_PATH = $ffmpeg }
-    if (Test-Path -LiteralPath $ffprobe -PathType Leaf) { $env:ALASS_FFPROBE_PATH = $ffprobe }
-    Remove-Item -LiteralPath $OutputPath -ErrorAction SilentlyContinue
-    $log = "$OutputPath.out.txt"; $errors = "$OutputPath.err.txt"
-    # A higher split penalty keeps one shift for the episode unless a jump is clear (songs alone do not move it).
-    # No frame-rate guessing: a subtitle is only moved in time, never stretched (a wrong guess stretched a
-    # 24-minute episode's subtitle to 30 minutes).
-    $arguments = '--disable-fps-guessing --split-penalty 20 "{0}" "{1}" "{2}"' -f $VideoPath, $SubtitlePath, $OutputPath
-    $process = Start-Process -FilePath $AlassPath -ArgumentList $arguments -NoNewWindow -PassThru `
-        -RedirectStandardOutput $log -RedirectStandardError $errors
-    $null = $process.Handle  # keeps the exit code readable after it ends
-    return [pscustomobject]@{ Process = $process; Video = $VideoPath; Subtitle = $SubtitlePath; Output = $OutputPath; Log = $log; Errors = $errors }
+function Get-BackupFolder([string]$Target) {
+    Join-Path (Join-Path $StateDirectory 'SubtitleBackups') (Get-TextHash $Target.ToLowerInvariant())
 }
 
-# Waits for one alass run and checks its result; returns a short note of the shift, or $null (not used).
-function Get-AlassResult($Job) {
-    $Job.Process.WaitForExit()
-    $code = $Job.Process.ExitCode
-    $lines = @(foreach ($path in $Job.Log, $Job.Errors) { if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path } })
-    Remove-Item -LiteralPath $Job.Log, $Job.Errors -ErrorAction SilentlyContinue
-    $VideoPath = $Job.Video; $SubtitlePath = $Job.Subtitle; $OutputPath = $Job.Output
-    if ($code -ne 0 -or -not (Test-Path -LiteralPath $OutputPath -PathType Leaf) -or (Get-Item -LiteralPath $OutputPath).Length -eq 0) {
-        Write-Diagnostic "  Sync to the audio failed: $((@($lines | Where-Object { $_ -match 'error' }) + @($lines | Select-Object -Last 1)) | Select-Object -First 1)"
-        return $null
-    }
-    # Safety check: the synced subtitle must keep its length and end within the video; otherwise it is not used.
-    $before = Get-SubtitleSpan $SubtitlePath; $after = Get-SubtitleSpan $OutputPath
-    $videoSeconds = 0
-    if (Test-Path -LiteralPath $ffprobe -PathType Leaf) {
-        $ErrorActionPreference = 'Continue'
-        [double]::TryParse((& $ffprobe -v error -show_entries format=duration -of csv=p=0 $VideoPath 2>$null | Select-Object -First 1), [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$videoSeconds) | Out-Null
-        $ErrorActionPreference = 'Stop'
-    }
-    if ($before -and $after) {
-        $stretched = [Math]::Abs(($after.Last - $after.First) - ($before.Last - $before.First)) -gt [Math]::Max(5, 0.02 * ($before.Last - $before.First))
-        $pastEnd = $videoSeconds -gt 0 -and $after.Last -gt $videoSeconds + 30
-        if ($stretched -or $pastEnd) {
-            Write-Diagnostic "  Sync to the audio rejected (it would $(if ($stretched) { 'stretch the subtitle' } else { 'end after the video' })); the subtitle is used as it is."
-            Remove-Item -LiteralPath $OutputPath -ErrorAction SilentlyContinue
-            return $null
-        }
-    }
-    $shifts = @($lines | ForEach-Object { if ($_ -match 'shifted block of (\d+) subtitles .* by (-?)(\d+):(\d+):([\d.]+)') {
-        [pscustomobject]@{ Count = [int]$Matches[1]; Seconds = ($(if ($Matches[2]) { -1 } else { 1 })) * ([int]$Matches[3] * 3600 + [int]$Matches[4] * 60 + [double]$Matches[5]) } } })
-    if (-not $shifts.Count) { return 'no change needed' }
-    $main = $shifts | Sort-Object Count -Descending | Select-Object -First 1
-    return ('shifted {0:+0.0;-0.0}s' -f $main.Seconds) + $(if ($shifts.Count -gt 1) { " ($($shifts.Count) parts)" } else { '' })
+function Get-ContentHash([string]$Path) {
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
 }
 
-# First and last subtitle times (seconds) of an .ass or .srt file, or $null.
-function Get-SubtitleSpan([string]$Path) {
-    $first = [double]::MaxValue; $last = 0.0
-    foreach ($line in [IO.File]::ReadLines($Path)) {
-        $m = [regex]::Match($line, '^Dialogue:\s*\d+,(\d+):(\d+):(\d+(?:\.\d+)?),(\d+):(\d+):(\d+(?:\.\d+)?)')
-        if (-not $m.Success) { $m = [regex]::Match($line, '^(\d+):(\d+):(\d+(?:[.,]\d+)?)\s*-->\s*(\d+):(\d+):(\d+(?:[.,]\d+)?)') }
-        if (-not $m.Success) { continue }
-        $g = $m.Groups
-        $start = [int]$g[1].Value * 3600 + [int]$g[2].Value * 60 + [double]::Parse($g[3].Value.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture)
-        $end = [int]$g[4].Value * 3600 + [int]$g[5].Value * 60 + [double]::Parse($g[6].Value.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture)
-        if ($start -lt $first) { $first = $start }
-        if ($end -gt $last) { $last = $end }
-    }
-    if ($last -le 0) { return $null }
-    return [pscustomobject]@{ First = $first; Last = $last }
-}
-
-# Subtitles are synced 8 at a time (measured: past 8 the network is the limit, 16 is no faster): each one is placed (or replaces the server's) as soon as its own sync ends.
-$MaxSyncJobs = 8
-$syncJobs = New-Object 'System.Collections.Generic.List[object]'
-$syncResults = New-Object 'System.Collections.Generic.List[string]'
-
-# Kind: 'New' (placed beside its video) or 'Replace' (takes the place of the server's subtitle). Without alass
-# the subtitle is placed at once and the result is returned as before.
-function Add-SubtitleImport([string]$Kind, $Video, [System.IO.FileInfo]$File, [string]$Destination, $SeriesFolder) {
-    $job = [pscustomobject]@{
-        Kind = $Kind; VideoItem = $Video; File = $File; Destination = $Destination; SeriesFolder = $SeriesFolder
-        Library = [pscustomobject]@{ Label = $libraryLabel; Shows = $Shows; ServerShows = $ServerShows }
-        Temporary = $null; Alass = $null
-    }
-    if ($AlassPath) {
-        while ($script:syncJobs.Count -ge $MaxSyncJobs) { Complete-SubtitleImport $script:syncJobs[0] }
-        $job.Temporary = Join-Path $StateDirectory ('sync-' + [guid]::NewGuid().ToString('N') + $File.Extension)
-        $job.Alass = Start-AlassJob $Video.FullName $File.FullName $job.Temporary
-    }
-    if (-not $job.Alass) { return Complete-SubtitleImport $job -Now }
-    $script:syncJobs.Add($job)
-    Write-ProgressLine 'Syncing subtitles to the audio' 0 0 -1 "$($script:syncJobs.Count) at once · $($File.Name)"
-}
-
-function Complete-SubtitleImport($Job, [switch]$Now) {
-    [void]$script:syncJobs.Remove($Job)
-    # Its lines go straight to the log (the buffer at this moment belongs to another file).
-    $savedBuffer = $script:diagnosticBuffer
-    if (-not $Now) { $script:diagnosticBuffer = $null }
-    try {
-        $File = $Job.File; $video = $Job.VideoItem; $destination = $Job.Destination; $seriesFolder = $Job.SeriesFolder
-        if ($Job.Alass) {
-            $note = Get-AlassResult $Job.Alass
-            if ($note) {
-                if ($note -ne 'no change needed') { [IO.File]::Copy($Job.Temporary, $File.FullName, $true); $File.Refresh() }
-                Write-Diagnostic "$($File.Name): synced to the episode's audio: $note"
+function Save-TimedFile([string]$InputPath, [string]$Target, [string]$Expected, [string]$Original) {
+    $folder = Get-BackupFolder $Target
+    $newHash = Get-ContentHash $InputPath
+    if ($Expected -and $newHash -eq $Expected) { return }
+    if ($Expected -or $Original) {
+        [void][IO.Directory]::CreateDirectory($folder)
+        $before = if ($Expected) { $Target } else { $Original }
+        $copy = Join-Path $folder (([guid]::NewGuid().ToString('N')) + '.tmp')
+        try {
+            [IO.File]::Copy($before,$copy)
+            if ($Expected -and (Get-ContentHash $copy) -ne $Expected) { throw 'Subtitle changed during analysis. Please rescan.' }
+            if ((Get-ContentHash $copy) -ne $newHash) {
+                $backup = Join-Path $folder ($newHash + [IO.Path]::GetExtension($Target))
+                if ([IO.File]::Exists($backup)) { [IO.File]::Copy($copy,$backup,$true) }
+                else { [IO.File]::Move($copy,$backup) }
+                [IO.File]::WriteAllText((Join-Path $folder 'target.txt'),$Target)
             }
-        }
-        $script:Shows = $Job.Library.Shows; $script:ServerShows = $Job.Library.ServerShows
-        $script:serverShowsRoot = "$($Job.Library.ServerShows)".Replace('\', '/').TrimEnd('/'); $script:libraryLabel = $Job.Library.Label
-        $result = if ($Job.Kind -eq 'Replace') { Complete-SubtitleReplace $File $video $destination $seriesFolder }
-            else { Complete-SubtitleNew $File $video $destination $seriesFolder }
-        $result = @($result | Where-Object { $_ }) -join ' '
-        if ($Now) { if ($result) { return $result } else { return } }
-        if ($result) { $script:syncResults.Add("$($File.Name) - $result") }
-    } catch {
-        if ($Now) { throw }
-        Write-Diagnostic "$($Job.File.Name): Result: error. $($_.Exception.Message)"
-        $script:syncResults.Add("$($Job.File.Name) - $($_.Exception.Message)")
-    } finally {
-        if ($Job.Temporary) { Remove-Item -LiteralPath $Job.Temporary -ErrorAction SilentlyContinue }
-        $script:diagnosticBuffer = $savedBuffer
+        } finally { [IO.File]::Delete($copy) }
     }
-}
-
-# The syncs still running when the pass ends; returns the problems to report.
-function Complete-SubtitleImports {
-    while ($script:syncJobs.Count) { Complete-SubtitleImport $script:syncJobs[0] }
-    $results = @($script:syncResults)
-    $script:syncResults.Clear()
-    $results
-}
-
-function Complete-SubtitleNew([System.IO.FileInfo]$File, $video, [string]$destination, $seriesFolder) {
-    Add-PendingRefresh $seriesFolder.FullName
-    $message = "Imported subtitle $($File.Name) -> $($video.Directory.Name)\$([IO.Path]::GetFileName($destination))"
-    Move-MediaFile $File.FullName $destination (New-ImportEntry 'Subtitle' $File.FullName $seriesFolder.FullName $video.FullName $message)
-    Write-Diagnostic "  Result: $(if ($UploadShare) { 'sent to the server as' } else { 'placed as' }) $libraryLabel\$($seriesFolder.Name)\$($video.Directory.Name)\$([IO.Path]::GetFileName($destination))"
-}
-
-function Complete-SubtitleReplace([System.IO.FileInfo]$File, $video, [string]$destination, $seriesFolder) {
+    if ($Expected -and (Get-ContentHash $Target) -ne $Expected) { throw 'Subtitle changed before saving.' }
     if ($UploadShare) {
-        $item = Start-ProtectedUpload $UploadShare $libraryLabel $Shows $File.FullName $destination -Resync
+        $item = Start-ProtectedUpload $UploadShare $libraryLabel $Shows $InputPath $Target -Resync:([bool]$Expected)
         Wait-ProtectedUploads @($item)
-        if ($item.Error) {
-            Write-Diagnostic "  Result: error. The new version could not replace the server's subtitle: $($item.Error)"
-            return "Not replaced yet (kept in the Inbox): the server could not take the new version: $($item.Error)"
-        }
-    } else { [IO.File]::Copy($File.FullName, $destination, $true) }
-    Remove-Item -LiteralPath $File.FullName -Force
-    $seen.Remove($File.FullName)
-    Add-PendingRefresh $seriesFolder.FullName
-    Write-IntegrationEvent 'Subtitle' $seriesFolder.FullName $video.FullName
-    Write-Activity "Replaced subtitle with a new version: $($File.Name) -> $($video.Directory.Name)\$([IO.Path]::GetFileName($destination))"
+        if ($item.Error) { throw $item.Error }
+    } else {
+        $stage = Join-Path ([IO.Path]::GetDirectoryName($Target)) ('.jellyfin-'+[guid]::NewGuid().ToString('N')+'.incoming')
+        try {
+            [IO.File]::Copy($InputPath,$stage)
+            if ($Expected) { [IO.File]::Replace($stage,$Target,"$stage.old"); [IO.File]::Delete("$stage.old") }
+            else { [IO.File]::Move($stage,$Target) }
+        } finally { [IO.File]::Delete($stage) }
+    }
+    if ((Get-ContentHash $Target) -ne $newHash) { throw 'Saved subtitle could not be verified. Check the folder before retrying.' }
 }
 
-# A new subtitle from the Inbox: synced to its episode before it is placed (the Inbox copy is replaced).
-function Sync-NewSubtitle($Video, [System.IO.FileInfo]$File) {
-    if (-not $AlassPath) { return }
-    Write-ProgressLine 'Syncing subtitle to the audio' 0 0 -1 $File.Name
-    $temporary = Join-Path $StateDirectory ('sync-' + [guid]::NewGuid().ToString('N') + $File.Extension)
+function Add-TimedSubtitle($Video,$File,[string]$Target,$SeriesFolder,[bool]$ReplaceOld) {
+    $temp = Join-Path $StateDirectory ([guid]::NewGuid().ToString('N') + $File.Extension)
+    $adjusted = Join-Path $StateDirectory ([guid]::NewGuid().ToString('N') + $File.Extension)
     try {
-        $note = Invoke-Alass $Video.FullName $File.FullName $temporary
-        if ($note) {
-            if ($note -ne 'no change needed') { [IO.File]::Copy($temporary, $File.FullName, $true); $File.Refresh() }
-            Write-Diagnostic "  Synced to the episode's audio: $note"
-        }
-    } finally { Remove-Item -LiteralPath $temporary -ErrorAction SilentlyContinue }
+        $expected = if ($ReplaceOld) { Get-ContentHash $Target }
+        $sourceHash = Get-ContentHash $File.FullName
+        [IO.File]::Copy($File.FullName,$temp)
+        if ($File.Extension -eq '.ass') { Repair-AssHeader $temp }
+        $note = 'automatic sync off'
+        if ($TimingPath) {
+            Write-ProgressLine 'Checking subtitle timing' 0 0 -1 $File.Name
+            try {
+                $note = [SubtitleTiming]::Analyze($Video.FullName,$temp,$adjusted,$ffmpeg,$ffprobe,0)
+                if ([IO.File]::Exists($adjusted)) { $tempToSave = $adjusted } else { $tempToSave = $temp }
+            } catch {
+                $reason = $_.Exception.GetBaseException().Message
+                Write-Diagnostic "  Result: error. Timing not verified: $reason"
+                return "Review needed. Kept in Inbox, library unchanged. $reason"
+            }
+        } else { $tempToSave = $temp }
+        if ((Get-ContentHash $File.FullName) -ne $sourceHash) { throw 'Inbox subtitle changed during analysis.' }
+        Save-TimedFile $tempToSave $Target $expected $File.FullName
+        if ((Get-ContentHash $File.FullName) -eq $sourceHash) { [IO.File]::Delete($File.FullName) }
+        [void]$seen.Remove($File.FullName)
+        Add-PendingRefresh $SeriesFolder.FullName
+        Write-IntegrationEvent 'Subtitle' $SeriesFolder.FullName $Video.FullName
+        $msg = "Imported subtitle $($File.Name) -> $([IO.Path]::GetFileName($Target)) | $note"
+        Write-Activity $msg
+        if ($Report) { Write-Host $msg }
+    } finally { [IO.File]::Delete($temp); [IO.File]::Delete($adjusted) }
 }
 
-# Subtitles tab, Sync Selected: each listed episode's subtitles already in the library are synced again and put
-# back in place of the old ones (on a server, the upload asks Debian to overwrite that one subtitle).
 function Sync-ExistingSubtitles([string]$ListPath) {
-    $videos = @(Get-Content -LiteralPath $ListPath -Encoding UTF8 | Where-Object { $_ })
+    $videos = @(Get-Content -LiteralPath $ListPath -Encoding UTF8 | Where-Object { $_ } | Select-Object -Unique)
     $number = 0
     foreach ($videoPath in $videos) {
         $number++
         $video = Get-Item -LiteralPath $videoPath -ErrorAction SilentlyContinue
-        if (-not $video) { "$([IO.Path]::GetFileName($videoPath)) - The episode video was not found."; continue }
+        if (-not $video -or $video.Extension -notin $videoExtensions -or ($video.Attributes -band [IO.FileAttributes]::ReparsePoint)) { "$videoPath - Missing or invalid video."; continue }
         $library = $showLibraries | Where-Object { $video.FullName.StartsWith($_.Shows.TrimEnd('\') + '\', 'OrdinalIgnoreCase') } | Select-Object -First 1
-        if ($library) { Use-Library $library }
-        $subtitles = @(Get-ChildItem -LiteralPath $video.DirectoryName -File | Where-Object {
-            $_.Extension -in $subtitleExtensions -and $_.Name.StartsWith($video.BaseName + '.', 'OrdinalIgnoreCase') })
-        if (-not $subtitles.Count) { "$($video.Name) - No subtitle file to sync."; continue }
-        foreach ($subtitle in $subtitles) {
-            Write-ProgressLine 'Syncing subtitles' $number $videos.Count -1 $subtitle.Name
-            $temporary = Join-Path $StateDirectory ('sync-' + [guid]::NewGuid().ToString('N') + $subtitle.Extension)
+        if (-not $library) { "$videoPath - Outside the configured libraries."; continue }
+        Use-Library $library
+        $parent = $video.Directory
+        while ($parent -and $parent.FullName.TrimEnd('\') -ne $Shows.TrimEnd('\') -and -not ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $parent=$parent.Parent }
+        if (-not $parent -or $parent.FullName.TrimEnd('\') -ne $Shows.TrimEnd('\')) { "$videoPath - Unsafe folder."; continue }
+        $subtitles = @(Get-TrackFiles $video)
+        if (-not $subtitles.Count) { "$($video.Name) - No unique matching SRT or ASS file for this filter."; continue }
+        foreach ($sub in $subtitles) {
+            Write-ProgressLine 'Checking subtitle timing' $number $videos.Count -1 $sub.Name
+            $temp = Join-Path $StateDirectory ([guid]::NewGuid().ToString('N') + $sub.Extension)
             try {
-                $note = Invoke-Alass $video.FullName $subtitle.FullName $temporary
-                if (-not $note) { "$($subtitle.Name) - Could not be synced (see the diagnostic log)."; continue }
-                if ($note -eq 'no change needed') { "$($subtitle.Name) - Already in sync."; continue }
-                if ($UploadShare) {
-                    $item = Start-ProtectedUpload $UploadShare $libraryLabel $Shows $temporary $subtitle.FullName -Resync
-                    Wait-ProtectedUploads @($item)
-                    if ($item.Error) { "$($subtitle.Name) - Synced ($note) but not saved on the server: $($item.Error)"; continue }
-                } else { [IO.File]::Copy($temporary, $subtitle.FullName, $true) }
-                Write-Activity "Synced subtitle $($subtitle.Name) to the audio: $note"
-                "$($subtitle.Name) - Synced to the audio: $note."
-            } finally { Remove-Item -LiteralPath $temporary -ErrorAction SilentlyContinue }
+                $old = Get-ContentHash $sub.FullName
+                if ($UndoTiming) {
+                    $backup = Join-Path (Get-BackupFolder $sub.FullName) ($old + $sub.Extension)
+                    if (-not [IO.File]::Exists($backup)) { throw 'No backup matches the current file.' }
+                    [IO.File]::Copy($backup,$temp)
+                    $note = 'restored previous subtitle'
+                } else {
+                    $note = [SubtitleTiming]::Analyze($video.FullName,$sub.FullName,$temp,$ffmpeg,$ffprobe,$DelayMs)
+                    if (-not [IO.File]::Exists($temp)) { "$($sub.Name) - $note"; continue }
+                }
+                if ($PreviewOnly) { "$($sub.Name) - Preview | $note"; continue }
+                Save-TimedFile $temp $sub.FullName $old ''
+                Write-Activity "Subtitle saved $($sub.Name) | $note"
+                "$($sub.Name) - Saved | $note"
+            } catch { "$($sub.Name) - Review needed. $($_.Exception.GetBaseException().Message)" }
+            finally { [IO.File]::Delete($temp) }
         }
     }
 }
+
 
 function Repair-AssHeader([string]$Path) {
     if ($UploadShare -and $Path.StartsWith("$Shows\", 'OrdinalIgnoreCase')) { return }
@@ -1556,11 +1533,11 @@ if (Test-Path -LiteralPath $unfoundRetryFile -PathType Leaf) {
 }
 if ($SyncList) {
     # Only the subtitle sync asked for in the Subtitles tab; the Inbox is not sorted in this run.
-    Sync-ExistingSubtitles $SyncList
+    try { Sync-ExistingSubtitles $SyncList } finally { $runLock.Dispose() }
     return
 }
 $retryUnfound = $FullTitleScan -or $RetryUnfound -or ([DateTime]::UtcNow - $lastUnfoundRetry).TotalHours -ge 6
-if ($retryUnfound) { Set-Content -LiteralPath $unfoundRetryFile -Value ([DateTime]::UtcNow.ToString('o')) -Encoding UTF8 }
+if ($retryUnfound -and -not $OnlyList) { Set-Content -LiteralPath $unfoundRetryFile -Value ([DateTime]::UtcNow.ToString('o')) -Encoding UTF8 }
 do {
     $waiting = $true
     $passClock = [Diagnostics.Stopwatch]::StartNew()
@@ -1569,6 +1546,12 @@ do {
         $inboxFiles = @(Get-SafeInboxFiles $Inbox | Sort-Object { $_.Extension -in $subtitleExtensions })
         $files = if ($retryUnfound) { $inboxFiles } else {
             @($inboxFiles | Where-Object { -not $_.FullName.StartsWith("$unfound\", 'OrdinalIgnoreCase') })
+        }
+        if ($OnlyList) {
+            $files=@($files | Where-Object { $allowed[$_.FullName] -eq "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" })
+        }
+        if ($ManualReplace -and -not $OnlyList) {
+            $files=@($files | Where-Object { -not $_.FullName.StartsWith("$replaceFolder\",'OrdinalIgnoreCase') })
         }
         if ($skipFiles.Count) { $files = @($files | Where-Object { -not $skipFiles.Contains($_.FullName) }) }
         $script:folderCache = $null
@@ -1590,6 +1573,8 @@ do {
             $script:diagnosticBuffer = New-Object 'System.Collections.Generic.List[string]'
             try {
                 if ($file.Extension -in $subtitleExtensions) {
+                    # Resolve against the final video, including uploads in this same batch.
+                    if ($uploadQueue.Count) { Complete-QueuedUploads }
                     $result = Import-Subtitle $file
                     if ($result) { "$($file.Name) - $result" }
                     continue
@@ -1616,8 +1601,6 @@ do {
             }
         })
         $script:diagnosticBuffer = $null
-        # Subtitles still syncing are placed now (their uploads join this pass's).
-        $pending = @($pending) + @(Complete-SubtitleImports)
         # Waiting for a free upload slot happens inside the pass but is upload time.
         $slotWaited = (Get-UploadSlotWait) - $slotWaitBefore
         $timings['Sorting'] += $passClock.Elapsed.TotalSeconds - $slotWaited
@@ -1646,6 +1629,7 @@ do {
         try { Set-Content -LiteralPath $diagnosedFile -Value @($diagnosed.Keys | ForEach-Object { "$_`t$($diagnosed[$_])" }) -Encoding UTF8 } catch {}
     } catch {
         Write-Activity "Inbox scan failed: $($_.Exception.Message)"
+        throw
     }
     # Every file was handled in this pass (none still copying): stop now instead of waiting out the time.
     if ($RunForSeconds -and -not $waiting) { break }

@@ -7,6 +7,9 @@
     [string]$TokenPath,
     [string]$OtherLibraries,
     [switch]$NoOpen,
+    [switch]$ListSeries,
+    [string]$SeriesId,
+    [string]$LibraryId,
     [switch]$Structured
 )
 
@@ -54,6 +57,7 @@ try {
                 catch { continue }
             }
         }
+        $catalog = [Collections.Generic.List[object]]::new()
         $found = [Collections.Generic.List[object]]::new()
         foreach ($root in $roots) {
             $Shows = $root.Shows
@@ -69,6 +73,19 @@ try {
                 continue
             }
             $id = [guid]::Parse($library.ItemId).ToString('N')
+            if ($ListSeries) {
+                $showsList = (Invoke-RestMethod "$server/Items?parentId=$id&recursive=true&includeItemTypes=Series&enableUserData=false" -Headers $headers -MaximumRedirection 0 -TimeoutSec 30).Items
+                foreach($show in $showsList) {
+                    if ($show.Id -and $show.Name) {
+                        $catalog.Add(@{Name=[string]$show.Name; Id=[guid]::Parse($show.Id).ToString('N'); Library=$id; Folder=$root.ServerShows})
+                    }
+                }
+                continue
+            }
+            if ($SeriesId) {
+                if ($id -ne $LibraryId) { continue }
+                $id=[guid]::Parse($SeriesId).ToString('N')
+            }
             $items = (Invoke-RestMethod "$server/Items?parentId=$id&recursive=true&includeItemTypes=Episode&fields=Path,MediaStreams&enableUserData=false" -Headers $headers -MaximumRedirection 0 -TimeoutSec 20).Items
             # Each library's paths are turned into Windows paths while its folders are current.
             foreach ($item in @($items)) {
@@ -83,10 +100,11 @@ try {
         $headers = $null
     }
 } catch {
-    Write-Report @('Unable to check subtitles.', 'Check that Jellyfin is running and that the episode sorter is connected to your account.', $_.Exception.Message)
+    if(-not $ListSeries -and -not $SeriesId){Write-Report @('Unable to check subtitles.', 'Check that Jellyfin is running and that the episode sorter is connected to your account.', $_.Exception.Message)}
     throw
 }
 
+if($ListSeries){ @{ Catalog=$catalog.ToArray() } | ConvertTo-Json -Depth 4 -Compress; return }
 $byFolder = @{}
 $withoutExternal = [Collections.Generic.List[string]]::new()
 $withoutAny = [Collections.Generic.List[string]]::new()
@@ -96,7 +114,8 @@ $episodes = @($found | Sort-Object SeriesName,ParentIndexNumber,IndexNumber,Name
 
 foreach ($episode in $episodes) {
     $tracks = @($episode.MediaStreams | Where-Object Type -EQ 'Subtitle')
-    if ($tracks | Where-Object IsExternal) { continue }
+    $external = @($tracks | Where-Object IsExternal)
+    $tracks = @($tracks | Where-Object { -not $_.IsExternal })
 
     $number = if ($null -ne $episode.ParentIndexNumber -and $null -ne $episode.IndexNumber) {
         'S{0:D2}E{1:D2}' -f $episode.ParentIndexNumber,$episode.IndexNumber
@@ -104,8 +123,8 @@ foreach ($episode in $episodes) {
     $entry = "$($episode.SeriesName) | $number | $($episode.Name)"
     $absolute = $null
     $nfo = [IO.Path]::ChangeExtension($episode.LocalPath,'.nfo')
-    if (Test-Path -LiteralPath $nfo -PathType Leaf) {
-        $metadata = Get-Content -LiteralPath $nfo -Raw
+    if (-not $external.Count -and (Test-Path -LiteralPath $nfo -PathType Leaf)) {
+        $metadata = Get-Content -LiteralPath $nfo -Raw -ErrorAction SilentlyContinue
         if ($metadata -match 'Episode Inbox: original absolute episode (\d+)') {
             $absolute = [int]$Matches[1]
             $entry += " | Absolute episode number: $absolute"
@@ -114,7 +133,7 @@ foreach ($episode in $episodes) {
     $languages = @($tracks | ForEach-Object Language | Where-Object { $_ } | Sort-Object -Unique)
     if ($languages.Count) { $entry += " | Embedded subtitles: $($languages -join ', ')" }
     elseif ($tracks.Count) { $entry += ' | Embedded subtitles: language unknown' }
-    else { $withoutAny.Add($entry) }
+    elseif (-not $external.Count) { $withoutAny.Add($entry) }
 
     $folder = [IO.Path]::GetDirectoryName($episode.LocalPath)
     if (-not $byFolder.ContainsKey($folder)) {
@@ -122,7 +141,7 @@ foreach ($episode in $episodes) {
     }
     $stem = [IO.Path]::GetFileNameWithoutExtension($episode.LocalPath)
     $local = @($byFolder[$folder] | Where-Object { $_.BaseName -eq $stem -or $_.BaseName.StartsWith("$stem.",'OrdinalIgnoreCase') })
-    if ($local.Count) {
+    if ($external.Count) { } elseif ($local.Count) {
         $localNotIndexed.Add("$entry | Files: $($local.Name -join ', ')")
     } else {
         $withoutExternal.Add($entry)
@@ -130,7 +149,10 @@ foreach ($episode in $episodes) {
     if ($Structured) {
         $rows.Add([pscustomobject]@{
             Series=$episode.SeriesName; Season=$episode.ParentIndexNumber; Number=$number; AbsoluteNumber=$absolute
-            Title=$episode.Name; Embedded=$languages; HasEmbedded=($tracks.Count -gt 0); HasUnindexedFile=($local.Count -gt 0); VideoPath=$episode.LocalPath
+            Title=$episode.Name; Embedded=$languages; HasEmbedded=($tracks.Count -gt 0); HasUnindexedFile=($local.Count -gt 0 -and -not $external.Count)
+            External=($external.Count -gt 0 -or $local.Count -gt 0)
+            Sidecars=@($local | Where-Object { $_.Extension -in '.srt','.ass' } | ForEach-Object { $_.Name.Substring($stem.Length+1) })
+            VideoPath=$episode.LocalPath
         })
     }
 }
@@ -148,7 +170,7 @@ if ($localNotIndexed.Count) { $lines.AddRange($localNotIndexed) } else { $lines.
 $lines.Add('')
 $lines.Add("Episodes without any subtitle tracks in Jellyfin ($($withoutAny.Count))")
 if ($withoutAny.Count) { $lines.AddRange($withoutAny) } else { $lines.Add('None.') }
-Write-Report $lines.ToArray()
+if(-not $SeriesId){Write-Report $lines.ToArray()}
 $summary = @{Episodes=$episodes.Count;MissingExternal=$withoutExternal.Count;UnindexedSidecars=$localNotIndexed.Count;NoTrack=$withoutAny.Count}
 if ($Structured) { $summary.Rows = $rows.ToArray() }
 $summary | ConvertTo-Json -Depth 5 -Compress
