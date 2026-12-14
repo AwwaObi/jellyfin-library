@@ -2,7 +2,7 @@
 
 Drop episodes, movies and subtitles on a Windows app, and they land in the right place in your
 [Jellyfin](https://jellyfin.org) library on a Debian server — named, sorted, with subtitles in the right
-language and timed to the audio.
+language and timed to the video.
 
 **[Download the latest release](https://github.com/AwwaObi/jellyfin-library/releases/latest)** ·
 [Project page](https://awwaobi.github.io/jellyfin-library/)
@@ -15,8 +15,8 @@ language and timed to the audio.
   (higher resolution, or the same with a quarter more bit rate) — or when you put it in **REPLACE**. The old
   file is kept for a day in `.jellyfin-upload/replaced/` first; that is the only place anything is ever deleted.
 - **Subtitles done right.** Subtitles with no language in their name get one from their text (Arabic, English,
-  Japanese …), so Jellyfin and Bazarr show the right language, and they are re-timed to the episode's audio with
-  [alass](https://github.com/kaegi/alass).
+  Japanese …), so Jellyfin and Bazarr show the right language, and the app re-times them to the episode: an
+  embedded text track first, then the audio. Uncertain matches are left for review, never saved.
 - **Keeps Jellyfin up to date.** The app signs in to Jellyfin and refreshes the library after an upload.
 - **One-command server setup.** The setup script finds Jellyfin (Docker, Podman or a native service), its Shows and
   Movies libraries and the server's address by itself.
@@ -34,7 +34,8 @@ To choose folders or answers yourself: `bash setup-jellyfin-share.sh --manual`.
 
 ### 2. On Windows
 
-1. Open **Jellyfin-Library.exe**.
+1. Run **Jellyfin-Setup.exe**. It installs the app, or updates an installed copy in place (settings and
+   shortcuts kept). It can also extract the full source.
 2. In **Connect to Server**, enter the server's address and the Samba password. The app signs Windows in to the
    shares and reads its settings from the server.
 3. Sign in to Jellyfin with an administrator account when asked (for library updates).
@@ -52,7 +53,8 @@ To choose folders or answers yourself: `bash setup-jellyfin-share.sh --manual`.
 
 ### When something goes wrong
 
-The newest file in the **Jellyfin Library Logs** folder on your Windows Desktop lists the problems of each sort.
+The newest file in the **Logs** folder beside the app (**Activity log › Log files › Open Logs Folder**) lists
+the problems of each sort.
 On the server: `journalctl -u jellyfin-library-upload.service -n 50 --no-pager`.
 
 ## Building from source
@@ -60,19 +62,20 @@ On the server: `journalctl -u jellyfin-library-upload.service -n 50 --no-pager`.
 The Windows app is plain C# for .NET Framework 4 — no SDK needed, only the compiler that ships with Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File windows-app\build-and-update.ps1
+powershell -NoProfile -ExecutionPolicy RemoteSigned -File windows-app\Source\build.ps1
 ```
 
-This builds `windows-app\out\Jellyfin-Library.exe` and updates an installed copy in place
-(pass `-Installed <path to your exe>`).
+This builds `windows-app\Source\out\Jellyfin-Setup.exe` (the installer, with the source inside) and
+`Jellyfin-Library.exe`. The tests and how to run them are in `windows-app/README-AR.md`.
 
 | Path | What it is |
 |---|---|
-| `windows-app/` | The Windows app (C#) and the PowerShell sorter, uploader and subtitle report it embeds |
+| `windows-app/Source/` | The Windows app (C#), its installer, the timing engine, and the PowerShell sorter, uploader and subtitle report it embeds |
+| `windows-app/Tests/` | Tests for the sorter, uploads, timing engine, installer and drag and drop |
 | `server/setup-jellyfin-share.sh` | One-time server setup (Samba shares, upload service) |
-| `server/publish-media.py` | Server side: publishes uploads into the libraries, syncs subtitles |
+| `server/publish-media.py` | Server side: publishes uploads into the libraries |
 
 ## License
 
-[GPL-3.0](LICENSE). Bundles [alass](https://github.com/kaegi/alass) (GPL-3.0, `windows-app/assets/alass-LICENSE.txt`).
+[GPL-3.0](LICENSE). Bundles [alass](https://github.com/kaegi/alass) for the server (GPL-3.0, `server/alass-LICENSE.txt`).
 Not affiliated with the Jellyfin project; the Jellyfin logo belongs to its owners.

@@ -37,7 +37,7 @@ Inbox folders:
 
 ## When something goes wrong
 
-Send the newest file in the **Jellyfin Library Logs** folder on your Windows Desktop. Each sort has its own file (the newest 20 are kept), listing only problems.
+Send the newest file in the **Logs** folder beside the Windows app (Activity log › Log files › Open Logs Folder). Each sort has its own file (the newest 20 are kept), listing only problems.
 After setup, the server's log is also copied into that folder as **Jellyfin Library - Server Setup Log.txt**.
 
 If an upload stays queued, the server administrator can check
