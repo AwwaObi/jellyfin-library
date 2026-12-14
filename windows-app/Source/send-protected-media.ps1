@@ -308,7 +308,13 @@ function Wait-ProtectedUploads($Uploads) {
                 if ($receipts.Contains($item.Receipt)) {
                     $result = [IO.File]::ReadAllText($item.Receipt)
                     Remove-Item -LiteralPath $item.Receipt -ErrorAction SilentlyContinue
-                    if ($result -ne 'OK') { $item.Error = $result; $item.Done = $true; continue }
+                    if ($result -ne 'OK') {
+                        # Servers set up before 2.1.4 refuse "%" in names ("100% ..."): say what to do.
+                        if ($result -like 'ERROR: Invalid file name*' -and $item.Target.Contains('%')) {
+                            $result = 'The server refuses "%" in names. Run setup-jellyfin-share.sh on the server again to update it, then sort again.'
+                        }
+                        $item.Error = $result; $item.Done = $true; continue
+                    }
                     # Windows can cache negative SMB file lookups for several seconds.
                     $item.VerifyUntil = [DateTime]::UtcNow.AddSeconds(15)
                 } elseif ([DateTime]::UtcNow -ge $item.Deadline -and ([DateTime]::UtcNow - $script:serverProgressAt).TotalMinutes -ge 3) {

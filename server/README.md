@@ -12,6 +12,9 @@ that publishes uploads without replacing existing files, and leaves the app's se
 
 To choose folders or answers yourself: `bash setup-jellyfin-share.sh --manual`
 
+To update the server after a new release, run `bash setup-jellyfin-share.sh` again from the new files: it
+installs the new upload service in place (the Samba password is only asked the first time).
+
 The setup log is saved as `jellyfin-setup-log.txt` in your home folder (and Desktop, if there is one).
 
 ## 2. On Windows

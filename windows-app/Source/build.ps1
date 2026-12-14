@@ -46,6 +46,7 @@ foreach ($relative in @(
     'Tests/Lazy.ps1',
     'Tests/Leftovers.ps1',
     'Tests/Normal.ps1',
+    'Tests/Percent.ps1',
     'Tests/Protection.ps1',
     'Tests/Race.ps1',
     'Tests/Report.ps1',

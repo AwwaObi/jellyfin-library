@@ -25,9 +25,11 @@ ANIME = VIDEO | {'.srt', '.ass', '.nfo', '.jpg'}
 
 
 def entry_name(value):
+    # Names only reach file calls relative to a folder descriptor (never a shell or a unit file), so "%" as in
+    # "100% ..." is a plain character here.
     return (isinstance(value, str) and value and not value.startswith('.')
             and not value.endswith((' ', '.')) and len(value.encode('utf-8')) <= 255
-            and all(ord(c) >= 32 and c not in '\\/:%' for c in value))
+            and all(ord(c) >= 32 and c not in '\\/:' for c in value))
 
 
 @contextlib.contextmanager
