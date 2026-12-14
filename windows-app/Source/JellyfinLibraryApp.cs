@@ -41,6 +41,9 @@ internal static class Program
             return;
         }
         var showSignal = new System.Threading.EventWaitHandle(false, System.Threading.EventResetMode.AutoReset, ShowSignal);
+        // Files a copy closed half way left behind (this is the only copy of the app, so none is in use now).
+        string[] leftovers = Leftovers.Take();
+        if (leftovers.Length > 0) Task.Run(() => Leftovers.Remove(leftovers));
         // Anything unexpected is written to the application log before the app reports it.
         Application.ThreadException += (sender, error) => {
             AppLog.Write("Unexpected error", error.Exception.ToString());
@@ -475,6 +478,8 @@ internal sealed partial class LibraryWindow : Form
                     try {
                         SetBusy(true);
                         SetStatus("Reading dropped files...", Muted);
+                        // Files inside a ZIP are read before the drop ends, so the window is busy meanwhile: show why.
+                        Update();
                         string[] files;
                         try {
                             files = batch.Read(args.Data, string.IsNullOrEmpty(settings.Shows));
@@ -648,7 +653,8 @@ internal sealed partial class LibraryWindow : Form
                 Directory.CreateDirectory(Path.GetDirectoryName(batch));
                 File.WriteAllText(batch, new JavaScriptSerializer().Serialize(uploads), new UTF8Encoding(false));
                 string command = "& " + Literal(BundledTransfer()) + " -Upload " + Literal(settings.UploadShare) +
-                    " -Batch " + Literal(batch) + " -ProgressLines";
+                    " -Batch " + Literal(batch) + " -Journal " + Literal(Path.Combine(ProfileState(settings), "movie-partial-files.txt")) +
+                    " -ProgressLines";
                 var job = RunPowerShell(command, line => { if (line.StartsWith("##P|", StringComparison.Ordinal)) JobLine(line); });
                 var reported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string line in job.Output.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
@@ -795,8 +801,8 @@ internal sealed partial class LibraryWindow : Form
         }
         finally { selectingServer = false; }
         ShowText(configured ? "Choose files or drop them here to start. You can follow each transfer on this page." : "Select Settings > Connect to Server to set up your server.");
-        
-        SetBusy(false);
+        // A job that is still running keeps the window busy until it ends.
+        if (!running) SetBusy(false);
         SetStatus(configured ? "Ready for " + settings.Name : "Set up a destination to get started.", Muted);
         if(configured)NoteSortFinished();
         WatchInbox();
@@ -1210,6 +1216,7 @@ internal sealed partial class LibraryWindow : Form
             return null;
         }
         string temporary = Path.Combine(setup.Inbox, Guid.NewGuid().ToString("N") + ".incoming");
+        Leftovers.Add(temporary);
         try
         {
             using (var source = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -1230,7 +1237,7 @@ internal sealed partial class LibraryWindow : Form
             staged = destination;
             return null;
         }
-        finally { File.Delete(temporary); }
+        finally { File.Delete(temporary); Leftovers.Done(temporary); }
     }
 
     private void ShowText(string text)
@@ -1637,8 +1644,10 @@ internal sealed partial class LibraryWindow : Form
                 string events = serviceSync.CreateEventPath();
                 if (events != null) parameters += " -IntegrationEventsFile " + Literal(events);
                 }
+                // The transfer script also keeps the list of half-made files, so the sorter always gets it.
+                parameters += " -TransferScript " + Literal(BundledTransfer());
                 if (!string.IsNullOrEmpty(settings.UploadShare))
-                    parameters += " -UploadShare " + Literal(settings.UploadShare) + " -TransferScript " + Literal(BundledTransfer());
+                    parameters += " -UploadShare " + Literal(settings.UploadShare);
                 parameters += " -ShowsLabel " + Literal(settings.ShowsLabel) + " -ProgressLines";
                 // Files this app just copied into the Inbox are complete and are sorted without a settling wait.
                 string readyList = Path.Combine(profileState, "ready-files.txt");
@@ -1963,7 +1972,17 @@ internal sealed partial class LibraryWindow : Form
         catch (System.Xml.XmlException) { return errors; }
     }
 
-    private static string Literal(string path) { return "'" + path.Replace("'", "''") + "'"; }
+    // PowerShell ends a single-quoted string at ' and also at the curly quotes ‘ ’ ‚ ‛: each is doubled.
+    private static string Literal(string path)
+    {
+        var text = new StringBuilder("'");
+        foreach (char c in path)
+        {
+            if (c == '\'' || c == '‘' || c == '’' || c == '‚' || c == '‛') text.Append(c);
+            text.Append(c);
+        }
+        return text.Append('\'').ToString();
+    }
     private static string Quote(string path) { return "\"" + path + "\""; }
 
     private sealed class JobResult

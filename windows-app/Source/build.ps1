@@ -44,6 +44,7 @@ foreach ($relative in @(
     'Tests/Fixtures.py',
     'Tests/Integration.ps1',
     'Tests/Lazy.ps1',
+    'Tests/Leftovers.ps1',
     'Tests/Normal.ps1',
     'Tests/Protection.ps1',
     'Tests/Race.ps1',

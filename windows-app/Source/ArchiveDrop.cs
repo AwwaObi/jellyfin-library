@@ -49,7 +49,10 @@ internal sealed partial class LibraryWindow
             if (name.Length == 0 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
                 System.Text.RegularExpressions.Regex.IsMatch(name, @"^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]) *\.", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                 throw new IOException("Invalid file name: " + name);
-            Directory.CreateDirectory(folder);
+            if (!Directory.Exists(folder)) {
+                Leftovers.Add(folder);
+                Directory.CreateDirectory(folder);
+            }
             string dest = Path.Combine(folder, name);
             if (File.Exists(dest)) throw new IOException("Duplicate name in selection: " + name + ". Drop each separately.");
             using (var output = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
@@ -62,11 +65,20 @@ internal sealed partial class LibraryWindow
         public string[] Read(IDataObject data, bool movies)
         {
             bool wide = data.GetDataPresent("FileGroupDescriptorW", false);
+            string temp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\') + "\\";
+            var paths = data.GetDataPresent(DataFormats.FileDrop) ? data.GetData(DataFormats.FileDrop) as string[] : null;
+            // Explorer describes ordinary files as streams too. Files that really exist outside the temporary
+            // folder are used where they are: nothing is copied here, and a video on the Inbox's drive is linked.
+            if (paths != null && paths.Length > 0 && paths.All(path => {
+                    try {
+                        return (File.Exists(path) || Directory.Exists(path)) &&
+                            !Path.GetFullPath(path).StartsWith(temp, StringComparison.OrdinalIgnoreCase);
+                    } catch (Exception) { return false; }
+                }))
+                return paths;
             if (!wide && !data.GetDataPresent("FileGroupDescriptor", false)) {
-                var paths = data.GetData(DataFormats.FileDrop) as string[];
                 if (paths == null) return new string[0];
                 // Some archive managers provide short-lived paths instead of streams.
-                string temp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\') + "\\";
                 var result = new List<string>();
                 foreach (string path in paths) {
                     if (File.Exists(path) && Accept(path, movies) && Path.GetFullPath(path).StartsWith(temp, StringComparison.OrdinalIgnoreCase)) {
@@ -148,6 +160,7 @@ internal sealed partial class LibraryWindow
         {
             foreach (string path in files) try { File.Delete(path); } catch (IOException) {} catch (UnauthorizedAccessException) {}
             try { Directory.Delete(folder); } catch (IOException) {} catch (UnauthorizedAccessException) {}
+            if (!Directory.Exists(folder)) Leftovers.Done(folder);
         }
     }
 }

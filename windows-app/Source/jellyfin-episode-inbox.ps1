@@ -45,15 +45,23 @@ if ($TimingPath) {
     [SubtitleTiming]::CacheDirectory = Join-Path $StateDirectory 'TimingCache'
 }
 if ($SyncList -and -not $TimingPath) { throw 'Timing component is missing.' }
+# The upload script also holds the list of half-made files (Add-PartialFile), used without uploads too.
+if (-not $TransferScript) { $TransferScript = Join-Path $PSScriptRoot 'send-protected-media.ps1' }
+if ($UploadShare -and -not (Test-Path -LiteralPath $TransferScript -PathType Leaf)) { throw 'The upload component is missing.' }
 # Dot-sourcing binds the upload script's own parameters here too, so the shared -ProgressLines switch is kept.
-if ($UploadShare) {
+if (Test-Path -LiteralPath $TransferScript -PathType Leaf) {
     $keepProgressLines = [bool]$ProgressLines
     . $TransferScript
     $ProgressLines = $keepProgressLines
     # Its other parameters are left here as typed variables ([string]$Library ...). PowerShell names ignore
     # case, so a later "$library" holding a library object would be turned into text: remove them.
-    Remove-Variable -Name Upload, Library, Root, Source, Destination, Batch -Scope Script -Force -ErrorAction SilentlyContinue
+    Remove-Variable -Name Upload, Library, Root, Source, Destination, Batch, Journal -Scope Script -Force -ErrorAction SilentlyContinue
+} else {
+    function Add-PartialFile { }
+    function Remove-PartialFile { }
+    function Clear-PartialFiles { }
 }
+$partialJournal = Join-Path $StateDirectory 'partial-files.txt'
 $videoExtensions = '.mkv','.mp4','.m4v','.avi','.mov','.webm','.wmv','.ts','.m2ts','.mpg','.mpeg'
 $subtitleExtensions = '.srt','.ass'
 $subtitleFlags = 'default','forced','foreign','sdh','cc','hi'
@@ -66,6 +74,8 @@ foreach ($culture in [Globalization.CultureInfo]::GetCultures([Globalization.Cul
     }
 }
 $seen = @{}
+# Seconds spent reading both copies of a file to compare them (a same-size duplicate, a finished upload).
+$verifySeconds = 0.0
 $uploadQueue = New-Object 'System.Collections.Generic.List[object]'
 $readyFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 if ($ReadyList -and (Test-Path -LiteralPath $ReadyList -PathType Leaf)) {
@@ -384,7 +394,10 @@ function Complete-QueuedUploads {
             }
             # Quarantine the exact file before validating it. Never remove a later arrival at the same path.
             $held = Join-Path ([IO.Path]::GetDirectoryName($entry.Source)) ('.verify-'+[guid]::NewGuid().ToString('N')+'.incoming')
+            $verifyClock = [Diagnostics.Stopwatch]::StartNew()
             try {
+                # Noted first: a check that is stopped half way puts the file back on the next run.
+                Add-PartialFile 'held' $held $entry.Source
                 [IO.File]::Move($entry.Source,$held)
                 $info = Get-Item -Force -LiteralPath $held
                 if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint -or
@@ -395,15 +408,17 @@ function Complete-QueuedUploads {
                     if ((Get-ContentHash $held) -ne (Get-ContentHash $entry.Item.Target)) { throw 'Published content differs.' }
                 } finally { $guard.Dispose() }
                 [IO.File]::Delete($held)
+                Remove-PartialFile $held
             } catch {
                 $why=$_.Exception.Message
                 if([IO.File]::Exists($held)) {
                     try { [IO.File]::Move($held,$entry.Source) } catch { $why+=" Preserved at $held" }
                 }
+                if (-not [IO.File]::Exists($held)) { Remove-PartialFile $held }
                 foreach ($asset in $entry.Assets) { Remove-Item -LiteralPath $asset.File -ErrorAction SilentlyContinue }
                 $problems.Add("$($entry.Name) - Review needed. $why")
                 continue
-            }
+            } finally { $script:verifySeconds += $verifyClock.Elapsed.TotalSeconds }
             Complete-ImportEntry $entry
             foreach ($asset in $entry.Assets) {
                 try {
@@ -437,6 +452,7 @@ function Move-MediaFile([string]$Source, [string]$Destination, $Entry) {
     }
 
     $temp = Join-Path ([IO.Path]::GetDirectoryName($Destination)) ('.jellyfin-' + [guid]::NewGuid().ToString('N') + '.incoming')
+    Add-PartialFile 'temp' $temp
     try {
         $inputFile = [IO.File]::Open($Source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         try {
@@ -470,6 +486,7 @@ function Move-MediaFile([string]$Source, [string]$Destination, $Entry) {
         if (Test-Path -LiteralPath $temp -PathType Leaf -ErrorAction SilentlyContinue) {
             Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue
         }
+        Remove-PartialFile $temp
     }
 }
 
@@ -479,6 +496,9 @@ function Add-EpisodeAssets([string]$VideoPath, [string]$Destination, $Identity, 
     $nfoPath = "$stem.nfo"
     $thumbnail = "$stem-thumb.jpg"
     $temporary = if ($UploadShare) { Join-Path $StateDirectory "$([guid]::NewGuid().ToString('N')).tmp" } else { "$stem.$([guid]::NewGuid().ToString('N')).tmp" }
+    # A temporary file beside the episode in the library is noted; those in StateDirectory are swept at the start.
+    $libraryTemporary = if (-not $UploadShare) { $temporary }
+    if ($libraryTemporary) { Add-PartialFile 'temp' $libraryTemporary }
     try {
         if (-not (Test-Path -LiteralPath $nfoPath)) {
             $numbering = if ($Identity.OriginalAbsolute) { "<!-- Episode Inbox: original absolute episode $($Identity.OriginalAbsolute) -->" } else { '' }
@@ -529,6 +549,7 @@ function Add-EpisodeAssets([string]$VideoPath, [string]$Destination, $Identity, 
         return 'FFmpeg could not extract a thumbnail from the video.'
     } finally {
         if (Test-Path -LiteralPath $temporary -PathType Leaf) { Remove-Item -LiteralPath $temporary }
+        if ($libraryTemporary) { Remove-PartialFile $libraryTemporary }
     }
 }
 
@@ -998,8 +1019,11 @@ function Import-Episode([System.IO.FileInfo]$File, $Identity) {
     $sameCopy = $episodeCopies | Where-Object { $_.Length -eq $File.Length } | Select-Object -First 1
     if ($sameCopy -and -not $File.FullName.StartsWith("$(Join-Path $Inbox 'REPLACE')\", 'OrdinalIgnoreCase')) {
         Write-ProgressLine 'Verifying duplicate' 0 0 -1 $File.Name
-        if (($sameCopy.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-            (Get-ContentHash $File.FullName) -ne (Get-ContentHash $sameCopy.FullName)) {
+        $verifyClock = [Diagnostics.Stopwatch]::StartNew()
+        $different = ($sameCopy.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-ContentHash $File.FullName) -ne (Get-ContentHash $sameCopy.FullName)
+        $script:verifySeconds += $verifyClock.Elapsed.TotalSeconds
+        if ($different) {
             return Move-AlreadyThere $File 'Same size but unverified or different content. Compare both versions.'
         }
         Write-Diagnostic "  Found show folder; the same file is already on the server: $($sameCopy.Name)"
@@ -1260,6 +1284,7 @@ function Save-TimedFile([string]$InputPath, [string]$Target, [string]$Expected, 
         [void][IO.Directory]::CreateDirectory($folder)
         $before = if ($Expected) { $Target } else { $Original }
         $copy = Join-Path $folder (([guid]::NewGuid().ToString('N')) + '.tmp')
+        Add-PartialFile 'temp' $copy
         try {
             [IO.File]::Copy($before,$copy)
             if ($Expected -and (Get-ContentHash $copy) -ne $Expected) { throw 'Subtitle changed during analysis. Please rescan.' }
@@ -1269,7 +1294,7 @@ function Save-TimedFile([string]$InputPath, [string]$Target, [string]$Expected, 
                 else { [IO.File]::Move($copy,$backup) }
                 [IO.File]::WriteAllText((Join-Path $folder 'target.txt'),$Target)
             }
-        } finally { [IO.File]::Delete($copy) }
+        } finally { [IO.File]::Delete($copy); Remove-PartialFile $copy }
     }
     if ($Expected -and (Get-ContentHash $Target) -ne $Expected) { throw 'Subtitle changed before saving.' }
     if ($UploadShare) {
@@ -1278,11 +1303,13 @@ function Save-TimedFile([string]$InputPath, [string]$Target, [string]$Expected, 
         if ($item.Error) { throw $item.Error }
     } else {
         $stage = Join-Path ([IO.Path]::GetDirectoryName($Target)) ('.jellyfin-'+[guid]::NewGuid().ToString('N')+'.incoming')
+        # "$stage.old" is not noted: after a failed replace it can hold the only copy of the subtitle.
+        Add-PartialFile 'temp' $stage
         try {
             [IO.File]::Copy($InputPath,$stage)
             if ($Expected) { [IO.File]::Replace($stage,$Target,"$stage.old"); [IO.File]::Delete("$stage.old") }
             else { [IO.File]::Move($stage,$Target) }
-        } finally { [IO.File]::Delete($stage) }
+        } finally { [IO.File]::Delete($stage); Remove-PartialFile $stage }
     }
     if ((Get-ContentHash $Target) -ne $newHash) { throw 'Saved subtitle could not be verified. Check the folder before retrying.' }
 }
@@ -1494,6 +1521,11 @@ while (-not $runLock) {
         Start-Sleep -Seconds 2
     }
 }
+# With the lock held no other sort runs: what a stopped one left half made goes now (a held Inbox file comes back).
+try { Clear-PartialFiles } catch { Write-Activity "Leftover cleanup failed: $($_.Exception.Message)" }
+foreach ($leftover in Get-ChildItem -LiteralPath $StateDirectory -File -Force -ErrorAction SilentlyContinue) {
+    if ($leftover.Name -match '^[0-9a-f]{32}\.(?:tmp|srt|ass)$') { Remove-Item -LiteralPath $leftover.FullName -Force -ErrorAction SilentlyContinue }
+}
 $unfound = Get-LibraryDirectory $Inbox 'UNFOUND'
 # Episodes put here replace the copy already on the server, whatever its quality (the old video is set
 # aside on the server, not deleted, and its subtitles are renamed to stay with the new one).
@@ -1522,7 +1554,7 @@ foreach ($path in $RepairSubtitlePaths) {
     Add-PendingRefresh $subtitle.Directory.Parent.FullName
 }
 # Seconds spent per stage, reported to the app at the end ("##T|stage|seconds") for its Desktop log.
-$timings = [ordered]@{ 'Sorting' = 0.0; 'Uploads' = 0.0; 'Updating Jellyfin' = 0.0 }
+$timings = [ordered]@{ 'Sorting' = 0.0; 'Uploads' = 0.0; 'Verifying copies' = 0.0; 'Updating Jellyfin' = 0.0 }
 # Subtitles in UNFOUND wait for their episode to reach the server. They are tried again only when that can
 # have happened: a video was added since the last try (see Complete-ImportEntry), 6 hours have passed, or a
 # full title scan was asked for. Other sorts handle only the new files.
@@ -1542,6 +1574,7 @@ do {
     $waiting = $true
     $passClock = [Diagnostics.Stopwatch]::StartNew()
     $slotWaitBefore = Get-UploadSlotWait
+    $verifyBefore = $verifySeconds
     try {
         $inboxFiles = @(Get-SafeInboxFiles $Inbox | Sort-Object { $_.Extension -in $subtitleExtensions })
         $files = if ($retryUnfound) { $inboxFiles } else {
@@ -1603,9 +1636,12 @@ do {
         $script:diagnosticBuffer = $null
         # Waiting for a free upload slot happens inside the pass but is upload time.
         $slotWaited = (Get-UploadSlotWait) - $slotWaitBefore
-        $timings['Sorting'] += $passClock.Elapsed.TotalSeconds - $slotWaited
+        $passVerified = $verifySeconds - $verifyBefore
+        $timings['Sorting'] += $passClock.Elapsed.TotalSeconds - $slotWaited - $passVerified
         $timings['Uploads'] += $slotWaited
+        $timings['Verifying copies'] += $passVerified
         # This pass's uploads are finished together; any that failed are reported like the other files.
+        $verifyBefore = $verifySeconds
         $uploadClock = [Diagnostics.Stopwatch]::StartNew()
         # An unexpected upload error is reported with the other results instead of ending the pass silently.
         try { $pending = @($pending) + @(Complete-QueuedUploads) }
@@ -1614,7 +1650,9 @@ do {
             $pending = @($pending) + @("Uploads failed: $($_.Exception.Message) The files stay in the Inbox for the next sort.")
             $uploadQueue.Clear()
         }
-        $timings['Uploads'] += $uploadClock.Elapsed.TotalSeconds
+        $uploadVerified = $verifySeconds - $verifyBefore
+        $timings['Uploads'] += $uploadClock.Elapsed.TotalSeconds - $uploadVerified
+        $timings['Verifying copies'] += $uploadVerified
         foreach ($path in @($seen.Keys)) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $seen.Remove($path) }
         }

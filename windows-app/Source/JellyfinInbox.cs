@@ -287,20 +287,78 @@ internal sealed partial class LibraryWindow
         if (running) return;
         var current = new HashSet<string>(InboxFiles().Select(FileKey), StringComparer.OrdinalIgnoreCase);
         int failed = 0;
+        var chosen = new List<string>();
+        var keys = new List<string>();
         foreach (string path in paths)
         {
             try
             {
                 string key = FileKey(new FileInfo(path));
                 if (!displayed.Contains(key) || !current.Contains(key)) { failed++; continue; }
-                Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(path,
-                    Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs, Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
-                inboxReasons.Remove(key);
+                chosen.Add(path);
+                keys.Add(key);
             }
             catch (Exception) { failed++; }
         }
-        SetStatus(failed == 0 ? paths.Count + " file(s) moved to the Recycle Bin." : failed + " file(s) could not be deleted.", failed == 0 ? Muted : Warning);
+        // One request for all files. Windows asks first for any file it cannot recycle (a network Inbox, or a
+        // file too large for the Recycle Bin) instead of deleting it for good without a word.
+        if (chosen.Count > 0) RecycleBin.Send(Handle, chosen);
+        for (int i = 0; i < chosen.Count; i++)
+        {
+            if (File.Exists(chosen[i])) failed++;
+            else inboxReasons.Remove(keys[i]);
+        }
+        int removed = chosen.Count(path => !File.Exists(path));
+        SetStatus(failed == 0 ? removed + " file(s) removed from the Inbox." :
+            removed + " removed, " + failed + " kept (changed, in use, or deletion cancelled).", failed == 0 ? Muted : Warning);
         NoteSortFinished(new HashSet<string>());
         RefreshInbox();
+    }
+}
+
+// Moves files to the Recycle Bin with the shell's own delete. FOF_WANTNUKEWARNING makes Windows ask before it
+// deletes for good a file it cannot recycle; the plain silent delete would remove it without a question.
+internal static class RecycleBin
+{
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential,
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private struct Operation64
+    {
+        public IntPtr Window; public uint Function; public string From, To; public ushort Flags;
+        public bool Aborted; public IntPtr Mappings; public string Title;
+    }
+
+    // 32-bit Windows packs this structure to single bytes.
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential,
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode, Pack = 1)]
+    private struct Operation32
+    {
+        public IntPtr Window; public uint Function; public string From, To; public ushort Flags;
+        public bool Aborted; public IntPtr Mappings; public string Title;
+    }
+
+    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, EntryPoint = "SHFileOperationW")]
+    private static extern int Run64(ref Operation64 operation);
+    [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, EntryPoint = "SHFileOperationW")]
+    private static extern int Run32(ref Operation32 operation);
+
+    private const uint Delete = 3;
+    private const ushort Silent = 0x4, NoConfirmation = 0x10, AllowUndo = 0x40, NoErrorUi = 0x400, WantNukeWarning = 0x4000;
+
+    public static void Send(IntPtr owner, IEnumerable<string> paths)
+    {
+        // A list of full paths, each ended by a null, and the list by one more.
+        string from = string.Concat(paths.Select(path => Path.GetFullPath(path) + "\0")) + "\0";
+        ushort flags = (ushort)(Silent | NoConfirmation | AllowUndo | NoErrorUi | WantNukeWarning);
+        if (IntPtr.Size == 8)
+        {
+            var operation = new Operation64 { Window = owner, Function = Delete, From = from, Flags = flags };
+            Run64(ref operation);
+        }
+        else
+        {
+            var operation = new Operation32 { Window = owner, Function = Delete, From = from, Flags = flags };
+            Run32(ref operation);
+        }
     }
 }

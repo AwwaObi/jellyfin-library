@@ -186,6 +186,7 @@ internal sealed class ServiceConnections
                 throw new ServiceException("The movie folder already contains a video.");
             string destination = Path.Combine(targetFolder, name + Path.GetExtension(source).ToLowerInvariant());
             string temp = Path.Combine(targetFolder, Guid.NewGuid().ToString("N") + ".incoming");
+            Leftovers.Add(temp);
             try
             {
                 using (var input = File.Open(source, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -197,7 +198,7 @@ internal sealed class ServiceConnections
                 File.Move(temp, destination);
                 return destination;
             }
-            finally { File.Delete(temp); }
+            finally { File.Delete(temp); Leftovers.Done(temp); }
         }
     }
 

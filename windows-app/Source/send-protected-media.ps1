@@ -6,8 +6,59 @@
     [string]$Destination,
     # A JSON list of { Library, Root, Source, Destination }: all are sent first, then waited for together.
     [string]$Batch,
-    [switch]$ProgressLines
+    [switch]$ProgressLines,
+    # The list of half-made files for this run (see Add-PartialFile).
+    [string]$Journal
 )
+
+# Files that are only half written while a step runs: a copy, an upload, an Inbox file held while it is checked.
+# Each is noted here before it is made and forgotten once the step ends. A run that was stopped (the app closed)
+# leaves its notes, and the next run removes those files, or puts a held Inbox file back under its own name.
+$partialJournal = if ($Journal) { $Journal } else { $null }
+
+function Add-PartialFile([string]$Kind, [string]$Path, [string]$Original = '') {
+    if (-not $script:partialJournal) { return }
+    [IO.File]::AppendAllText($script:partialJournal, "$Kind|$Path|$Original`r`n", [Text.UTF8Encoding]::new($false))
+}
+
+function Remove-PartialFile([string]$Path) {
+    if (-not $script:partialJournal -or -not [IO.File]::Exists($script:partialJournal)) { return }
+    $lines = @([IO.File]::ReadAllLines($script:partialJournal) | Where-Object { $_ -and $_.Split('|')[1] -ne $Path })
+    if ($lines.Count) { [IO.File]::WriteAllLines($script:partialJournal, [string[]]$lines, [Text.UTF8Encoding]::new($false)) }
+    else { [IO.File]::Delete($script:partialJournal) }
+}
+
+# Only for a run that nothing else can be running beside (the sorter holds its lock).
+function Clear-PartialFiles {
+    if (-not $script:partialJournal -or -not [IO.File]::Exists($script:partialJournal)) { return }
+    $kept = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($line in [IO.File]::ReadAllLines($script:partialJournal)) {
+        $fields = $line.Split('|')
+        if ($fields.Count -ne 3) { continue }
+        $path = $fields[1]
+        try {
+            switch ($fields[0]) {
+                'temp' { if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) } }
+                # Once its request is queued (.ready) the server owns the upload: it is left alone then.
+                'upload' {
+                    $stem = $path.Substring(0, $path.Length - '.upload'.Length)
+                    if (-not [IO.File]::Exists("$stem.ready")) {
+                        foreach ($leftover in $path, "$stem.json") { if ([IO.File]::Exists($leftover)) { [IO.File]::Delete($leftover) } }
+                    }
+                }
+                'held' {
+                    if ([IO.File]::Exists($path)) {
+                        if ([IO.File]::Exists($fields[2])) { throw "held file kept at $path" }
+                        [IO.File]::Move($path, $fields[2])
+                        Write-Host "Put back in the Inbox after an interrupted check: $([IO.Path]::GetFileName($fields[2]))"
+                    }
+                }
+            }
+        } catch { $kept.Add($line) }
+    }
+    if ($kept.Count) { [IO.File]::WriteAllLines($script:partialJournal, [string[]]$kept, [Text.UTF8Encoding]::new($false)) }
+    else { [IO.File]::Delete($script:partialJournal) }
+}
 
 # Up to this many files are copied to the share at once; small files (subtitles, .nfo) no longer wait in line.
 $MaxParallelUploads = 3
@@ -133,6 +184,7 @@ function Start-ProtectedUpload([string]$Upload, [string]$Library, [string]$Root,
     try {
         $length = $inputFile.Length
         if ($length -eq 0) { throw 'The source file is empty.' }
+        Add-PartialFile 'upload' $data
         $outputFile = [IO.File]::Open($data, 'CreateNew', 'Write', 'None')
         $request = @{ Library = $Library; Parts = $target.Substring($prefix.Length).Split('\'); Length = $length }
         # Replace: the name of the video this upload takes the place of, in the same folder (see publish-media.py).
@@ -150,6 +202,7 @@ function Start-ProtectedUpload([string]$Upload, [string]$Library, [string]$Root,
         if ($outputFile) { $outputFile.Dispose() }
         $inputFile.Dispose()
         Remove-Item -LiteralPath $data -ErrorAction SilentlyContinue
+        Remove-PartialFile $data
         throw
     }
     $script:activeCopies.Add($item)
@@ -208,7 +261,7 @@ function Complete-ProtectedCopy($Item) {
         $Item.Output.Dispose()
         $Item.Input.Dispose()
     }
-    if ($Item.Done) { Remove-Item -LiteralPath $Item.Data -ErrorAction SilentlyContinue; return }
+    if ($Item.Done) { Remove-Item -LiteralPath $Item.Data -ErrorAction SilentlyContinue; Remove-PartialFile $Item.Data; return }
     try {
         [IO.File]::WriteAllText($Item.Draft, $Item.Request, [Text.UTF8Encoding]::new($false))
         [IO.File]::Move($Item.Draft, $Item.Ready)
@@ -218,6 +271,8 @@ function Complete-ProtectedCopy($Item) {
         $Item.Done = $true
         Remove-Item -LiteralPath $Item.Data, $Item.Draft -ErrorAction SilentlyContinue
     }
+    # Queued for the server, or removed: no longer half made.
+    Remove-PartialFile $Item.Data
 }
 
 # True when the file shows up in a listing of its folder (not subject to the SMB "not found" cache).
@@ -283,6 +338,8 @@ function Send-ProtectedMedia([string]$Upload, [string]$Library, [string]$Root, [
 
 if ($Upload) {
     $ErrorActionPreference = 'Stop'
+    # The app runs one movie batch at a time, so what an earlier one left half made is removed first.
+    Clear-PartialFiles
     if ($Batch) {
         # Prints "OK|source" or "ERROR|source|message" per file, after all of them are done.
         $entries = ConvertFrom-Json (Get-Content -LiteralPath $Batch -Raw -Encoding UTF8)

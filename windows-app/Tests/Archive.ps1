@@ -44,3 +44,15 @@ if ((Get-FileHash -LiteralPath $files[1]).Hash -ne (Get-FileHash -LiteralPath "$
 'PASS shell ZIP' 
 }finally{$b.Dispose()}
 if(Test-Path -LiteralPath $files[0]){throw 'temp'}
+# An ordinary file dragged from Explorer is used where it is: no copy in the temporary folder.
+# Files inside %TEMP% are copied on purpose (archive tools extract there), so this needs a folder outside it.
+if ("$dir\".StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()),[StringComparison]::OrdinalIgnoreCase)){ "SKIP ordinary file: run Archive.ps1 from a folder outside %TEMP%"; return }
+$plain="$dir\plain.ass"
+[IO.File]::WriteAllText($plain,"[Script Info]")
+$data=[ShellTest]::Read(@($plain))
+$b=[Activator]::CreateInstance($t)
+try{
+$files=$b.Read($data,$false)
+if ($files.Count -ne 1 -or $files[0] -ne $plain){throw "ordinary file copied: $($files -join ', ')"}
+'PASS ordinary file'
+}finally{$b.Dispose()}

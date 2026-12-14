@@ -84,6 +84,73 @@ internal static class FileLinks
     }
 }
 
+// Files the app itself is still writing (a copy into the Inbox or a movie folder, a ZIP read into the temporary
+// folder). Each is noted before it is made and forgotten once done. When the app is closed half way the note
+// stays, and the next start removes the file. Only one copy of the app runs, so nothing noted is in use then.
+internal static class Leftovers
+{
+    private static readonly object Gate = new object();
+    private static string Journal { get {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JellyfinEpisodeInbox", "app-partial-files.txt");
+    } }
+
+    public static void Add(string path)
+    {
+        try { lock (Gate) { Directory.CreateDirectory(Path.GetDirectoryName(Journal)); File.AppendAllText(Journal, path + Environment.NewLine, new UTF8Encoding(false)); } }
+        catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    public static void Done(string path)
+    {
+        try
+        {
+            lock (Gate)
+            {
+                if (!File.Exists(Journal)) return;
+                var lines = File.ReadAllLines(Journal).Where(line => line.Length > 0 && !line.Equals(path, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (lines.Length == 0) File.Delete(Journal);
+                else File.WriteAllLines(Journal, lines, new UTF8Encoding(false));
+            }
+        }
+        catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    // At start-up, before any copy can begin: the notes of the last session, taken off the list.
+    public static string[] Take()
+    {
+        try
+        {
+            lock (Gate)
+            {
+                if (!File.Exists(Journal)) return new string[0];
+                var stale = File.ReadAllLines(Journal).Where(line => line.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                File.Delete(Journal);
+                return stale;
+            }
+        }
+        catch (IOException) { return new string[0]; }
+        catch (UnauthorizedAccessException) { return new string[0]; }
+    }
+
+    // Removes them (in the background: a share may be slow). Only names this app makes are removed: "*.incoming"
+    // files and its own "JellyfinDrop-*" folders. One that cannot be removed now is tried again next time.
+    public static void Remove(string[] stale)
+    {
+        string temp = Path.GetFullPath(Path.GetTempPath()).TrimEnd('\\') + "\\";
+        foreach (string path in stale)
+        {
+            try
+            {
+                if (path.EndsWith(".incoming", StringComparison.OrdinalIgnoreCase)) { if (File.Exists(path)) File.Delete(path); }
+                else if (Path.GetFileName(path).StartsWith("JellyfinDrop-", StringComparison.Ordinal) &&
+                    Path.GetFullPath(path).StartsWith(temp, StringComparison.OrdinalIgnoreCase))
+                { if (Directory.Exists(path)) Directory.Delete(path, true); }
+            }
+            catch (Exception) { Add(path); }
+        }
+    }
+}
+
 // Signs Windows in to the Samba shares and remembers the sign-in in Windows Credential Manager.
 internal static class ShareAccess
 {
@@ -185,6 +252,15 @@ internal sealed partial class LibraryWindow
     // sorts skip them; the user is asked whether to sort them.
     private HashSet<string> oldInboxFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private readonly Timer serverQueueTimer = new Timer { Interval = 5000 };
+    // The last count of the server's queue, while it is still being read (a share that does not answer).
+    private Task<int> serverQueueCount;
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowEnabled(IntPtr window);
+
+    // A dialog or message box of this window is open (Windows disables the window meanwhile). Timers still tick
+    // then, so automatic sorts wait: settings saved in that dialog must not change the destination of a running sort.
+    private bool DialogOpen { get { return IsHandleCreated && !IsWindowEnabled(Handle); } }
 
     // The "Server saving" row: files waiting on the server, a bar for this batch, and the time left from
     // how fast the queue has been going down.
@@ -224,10 +300,13 @@ internal sealed partial class LibraryWindow
             int waiting = 0;
             if (!string.IsNullOrEmpty(share))
             {
-                var count = Task.Run(() => {
+                // A listing that has not answered yet is waited for, not started again: one blocked read at most.
+                if (serverQueueCount != null && !serverQueueCount.IsCompleted) return;
+                var count = serverQueueCount = Task.Run(() => {
                     try { return Directory.EnumerateFiles(share, "*.ready").Count(); } catch (Exception) { return 0; }
                 });
-                if (await Task.WhenAny(count, Task.Delay(5000)) == count) waiting = count.Result;
+                if (await Task.WhenAny(count, Task.Delay(5000)) != count) return;
+                waiting = count.Result;
             }
             if (closing || IsDisposed) return;
             ShowServerQueue(waiting);
@@ -238,7 +317,7 @@ internal sealed partial class LibraryWindow
             if (closing || !configured || !AutoSort) return;
             // Changes made while a sort runs are checked again once it is over.
             // A new arrival during a transfer gets another pass.
-            if (running) { autoSortTimer.Start(); return; }
+            if (running || DialogOpen) { autoSortTimer.Start(); return; }
             if (!HasNewInboxFiles()) return;
             await RunJob(false);
         };
@@ -249,7 +328,7 @@ internal sealed partial class LibraryWindow
         jellyfinFollowUp.Tick += async (sender, args) => {
             jellyfinFollowUp.Stop();
             if (closing || !configured) return;
-            if (running) { jellyfinFollowUp.Start(); return; }
+            if (running || DialogOpen) { jellyfinFollowUp.Start(); return; }
             // New files in the Inbox: a normal sort, so their results are shown (it also does the Jellyfin update).
             // Otherwise quiet: the results of the last sort stay on screen; the log gets an entry only if something was updated.
             if (HasNewInboxFiles()) await RunJob(false);
@@ -316,6 +395,7 @@ internal sealed partial class LibraryWindow
 
     private async void ReviewWaitingFiles()
     {
+        while (DialogOpen && !closing && !IsDisposed) await Task.Delay(2000);
         if (closing || running || !configured) return;
         LoadInboxReasons();
         var old = InboxFiles().Where(file => oldInboxFiles.Contains(FileKey(file))).ToList();
