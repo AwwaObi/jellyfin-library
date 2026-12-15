@@ -1,4 +1,4 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 # Debian stopped publishing: the first upload gives up after 3 minutes, the rest of the Inbox is left
 # alone at once (not 3 more minutes per file), and every file stays in the Inbox. Takes about 3 minutes.
 $test=Join-Path $pwd ([guid]::NewGuid().ToString('N'))

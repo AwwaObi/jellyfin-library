@@ -291,11 +291,15 @@ function Complete-ProtectedCopy($Item) {
     Remove-PartialFile $Item.Data
 }
 
-# True when the file shows up in a listing of its folder (not subject to the SMB "not found" cache).
-function Test-ListedFile([string]$Path) {
-    try { return @([IO.Directory]::EnumerateFiles([IO.Path]::GetDirectoryName($Path), [IO.Path]::GetFileName($Path))).Count -gt 0 }
+# True when the published file opens by its own path with the expected length. Opened, not looked up in its
+# folder: Windows keeps an SMB folder listing up to 10 seconds, so a file Debian has just placed stays out of
+# a listing made moments before (each subtitle waited that long). A "not found" kept by Windows for up to
+# 5 seconds only makes this return false until it expires; the caller tries again until VerifyUntil.
+function Test-PublishedFile([string]$Path, [long]$Length) {
+    try { $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete') }
     catch [IO.IOException] { return $false }
     catch [UnauthorizedAccessException] { return $false }
+    try { return $stream.Length -eq $Length } finally { $stream.Dispose() }
 }
 
 # Waits for Debian to publish every queued upload. Each item ends with Done set and Error empty on success.
@@ -348,7 +352,7 @@ function Wait-ProtectedUploads($Uploads) {
                     $item.Error = $script:uploadServiceStalled; $item.Done = $true; continue
                 } else { continue }
             }
-            if ((Test-ListedFile $item.Target) -and ([IO.FileInfo]::new($item.Target)).Length -eq $item.Length) { $item.Done = $true }
+            if (Test-PublishedFile $item.Target $item.Length) { $item.Done = $true }
             elseif ([DateTime]::UtcNow -ge $item.VerifyUntil) {
                 $item.Error = 'Debian finished the upload, but the destination could not be verified.'; $item.Done = $true
             }

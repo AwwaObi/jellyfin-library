@@ -6,6 +6,9 @@
     [string]$ServerShows,
     [string]$ShowsLabel = 'Anime',
     [string]$OtherLibraries,
+    # The Movies library: movie subtitles in the Inbox go beside their movie there (Find-MovieVideo).
+    [string]$Movies,
+    [string]$MoviesLabel = 'Movies',
     [string]$TokenPath,
     [string]$IntegrationEventsFile,
     [string]$UploadShare,
@@ -102,6 +105,7 @@ $ffprobeMissingNoted = $false
 $diagnosticBuffer = $null
 $lastSearchNote = ''
 $episodeCatalogs = @{}
+$movieSubtitlesAdded = $false
 $statusFile = Join-Path $StateDirectory 'status.txt'
 $logFile = Join-Path $StateDirectory 'activity.log'
 $diagnosticFile = Join-Path $StateDirectory 'sort-diagnostic.log'
@@ -643,6 +647,71 @@ function Resolve-EpisodeSeason($Identity) {
     }
 }
 
+# TVmaze's episode list for a show folder: by the folder's TVDB id when its name has one ("[tvdbid-366263]"),
+# else by the show's name (Get-CatalogEpisodes). Nothing when TVmaze cannot be reached.
+function Get-FolderCatalog($Folder, [string]$SeriesName) {
+    if ($Folder.Name -match '\[tvdbid[-=](?<id>\d+)\]') {
+        $tvdb = [int]$Matches.id
+        $key = "tvdb:$tvdb"
+        if (-not $episodeCatalogs.ContainsKey($key)) {
+            $episodeCatalogs[$key] = @()
+            try {
+                $show = Invoke-RestMethod "https://api.tvmaze.com/lookup/shows?thetvdb=$tvdb" -TimeoutSec 8
+                if ($show.id) {
+                    # Assigned first: @() around Invoke-RestMethod keeps a JSON array as one item in Windows PowerShell.
+                    $list = Invoke-RestMethod "https://api.tvmaze.com/shows/$([int]$show.id)/episodes" -TimeoutSec 8
+                    $episodeCatalogs[$key] = @($list)
+                    Write-Activity "Episode title source: https://www.tvmaze.com/shows/$([int]$show.id) ($($Folder.Name))"
+                }
+            } catch { Write-Diagnostic "  TVmaze lookup failed: $($_.Exception.Message)" }
+        }
+        $episodeCatalogs[$key]
+        return
+    }
+    # A failure is remembered for the rest of the run under its own key, so each subtitle of the show does not
+    # wait for it again, while Resolve-EpisodeSeason still sees the error (its file stays in the Inbox).
+    if ($episodeCatalogs.ContainsKey("failed:$SeriesName")) { return }
+    try { Get-CatalogEpisodes $SeriesName } catch {
+        Write-Diagnostic "  TVmaze lookup failed: $($_.Exception.Message)"
+        $episodeCatalogs["failed:$SeriesName"] = $true
+    }
+}
+
+# A show kept as one long season (TVDB's order: "Season 01" holds every episode) gets subtitles named by
+# the broadcast seasons ("S4 - 13"). TVmaze's season lengths turn S4E13 into episode 49, and the video is
+# taken only when its name carries that number and TVmaze's title for S4E13, so a library numbered
+# another way never gets a subtitle on the wrong episode. Returns the matching videos (one when sure).
+function Find-VideoBySeasonOrder($Identity, $SeriesFolder, $AllSeasons) {
+    $ordered = @(Get-AbsoluteCatalog @(Get-FolderCatalog $SeriesFolder $Identity.Series))
+    if (-not $ordered.Count) { Write-Diagnostic '  TVmaze has no complete season list for this show.'; return }
+    $index = -1
+    for ($i = 0; $i -lt $ordered.Count; $i++) {
+        if ([int]$ordered[$i].season -eq $Identity.Season -and [int]$ordered[$i].number -eq $Identity.Episode) { $index = $i; break }
+    }
+    if ($index -lt 0) { Write-Diagnostic "  TVmaze has no S$($Identity.Season)E$($Identity.Episode)."; return }
+    $absolute = $index + 1
+    $title = [string]$ordered[$index].name
+    $found = @(foreach ($season in $AllSeasons) {
+        $firstSeason = $season.Name -match '^(?:Season\s*|S)0*1$'
+        Get-ListedItems $season.FullName | Where-Object {
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.Extension -in $videoExtensions -and
+                ($_.BaseName -match ('(?:^|\s-\s)0*{0}(?=\s-\s|$)' -f $absolute) -or
+                ($firstSeason -and $_.BaseName -match ('(?:^|[^\p{{L}}\d])S0*1[ ._-]*E0*{0}(?!\d)' -f $absolute)))
+        }
+    })
+    Write-Diagnostic "  TVmaze order: S$($Identity.Season)E$($Identity.Episode) is episode $absolute ('$title'); $($found.Count) video(s) carry that number"
+    if ($found.Count -ne 1) { return $found }
+    $titleKey = ($title -replace '[^\p{L}\p{N}]', '').ToLowerInvariant()
+    $videoKey = ($found[0].BaseName -replace '[^\p{L}\p{N}]', '').ToLowerInvariant()
+    # Placeholder titles ("TBA") prove nothing: any video named "… - TBA" would carry them.
+    if ($titleKey.Length -lt 3 -or $titleKey -match '^(?:(?:episode|ep)?\d+|tba|tbd|tbc|untitled|unknown)$' -or
+        -not $videoKey.Contains($titleKey)) {
+        Write-Diagnostic "  Not used: the video's name does not carry TVmaze's title: $($found[0].Name)"
+        return
+    }
+    $found
+}
+
 function Convert-ToLocalLibraryPath([string]$Path) {
     if (-not $Path) { return }
     $prefix = $serverShowsRoot + '/'
@@ -767,6 +836,25 @@ function Update-SeriesEpisodeTitles($Series) {
         Write-Activity $message
         Write-Host $message
     }
+}
+
+# A movie subtitle has no show to refresh: Jellyfin is asked to scan its libraries, as when a movie is added.
+# Uses the saved sign-in only; never asks for one.
+function Request-LibraryScan {
+    if (-not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) { Write-Host 'Select Connect to enable Jellyfin library updates.'; return }
+    try {
+        Add-Type -AssemblyName System.Security
+        $tokenBytes = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String([IO.File]::ReadAllText($tokenFile).Trim()),
+            $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        try { $scanHeaders = @{ Authorization = "$clientHeader, Token=`"$([Text.Encoding]::UTF8.GetString($tokenBytes))`"" } }
+        finally { [Array]::Clear($tokenBytes, 0, $tokenBytes.Length) }
+        [void](Invoke-RestMethod "$server/Library/Refresh" -Method Post -Headers $scanHeaders -MaximumRedirection 0 -TimeoutSec 10)
+        Write-Host 'Jellyfin library scan requested for the movie subtitles.'
+    } catch {
+        $message = "Jellyfin scan was unavailable: $($_.Exception.Message)"
+        Write-Activity $message
+        Write-Host $message
+    } finally { $scanHeaders = $null }
 }
 
 function Update-PendingMetadata([switch]$PendingOnly) {
@@ -1131,7 +1219,20 @@ function Import-Subtitle([System.IO.FileInfo]$File) {
     $identity = Get-EpisodeIdentity $File $stem
     if (-not $identity) {
         Write-Diagnostic "Subtitle $($File.Name): no show name and episode number could be read from '$stem'."
-        return Move-UnmatchedSubtitle $File 'Subtitle needs a recognizable show name and episode number.'
+        # Not an episode: a movie subtitle goes beside its movie in the Movies library.
+        $movie = Find-MovieVideo $stem
+        if ($movie -is [string]) {
+            Write-Diagnostic "  Result: UNFOUND. $movie"
+            return Move-UnmatchedSubtitle $File $movie
+        }
+        if ($movie) {
+            Write-Diagnostic "  Matched video: $($movie.Directory.Name)\$($movie.Name)"
+            $previous = [pscustomobject]@{ Label = $libraryLabel; Shows = $Shows; ServerShows = $ServerShows }
+            Use-Library ([pscustomobject]@{ Label = $MoviesLabel; Shows = $Movies; ServerShows = $Movies })
+            try { return Save-MatchedSubtitle $File $movie $suffix $null }
+            finally { Use-Library $previous }
+        }
+        return Move-UnmatchedSubtitle $File 'Subtitle needs a show name and episode number, or a movie name and year.'
     }
     $absolute = if ($identity.AbsoluteNumber) { $identity.Episode }
     Write-Diagnostic "Subtitle $($File.Name): read as '$($identity.Series)' $(if ($absolute) { "absolute episode $absolute" } else { "S$($identity.Season)E$($identity.Episode)" })"
@@ -1199,6 +1300,10 @@ function Import-Subtitle([System.IO.FileInfo]$File) {
         })
         if ($videos.Count -gt 1) { $videos = @($videos | Where-Object BaseName -EQ $stem) }
         Write-Diagnostic "  Looked for S$($identity.Season)E$($identity.Episode) in: $(if ($seasons.Count) { ($seasons.Name) -join ', ' } else { "no 'Season $($identity.Season)' folder (folders: $(($allSeasons.Name) -join ', '))" }); $($videos.Count) matching video(s)"
+        # No folder for that season: the library may number the show as one season (see Find-VideoBySeasonOrder).
+        if (-not $videos.Count -and -not $seasons.Count -and -not $absolute -and $allSeasons.Count) {
+            $videos = @(Find-VideoBySeasonOrder $identity $seriesFolder $allSeasons)
+        }
     }
     if ($videos.Count -ne 1) {
         Write-Diagnostic "  Result: UNFOUND. $(if ($videos.Count) { "Several videos match: $(($videos.Name) -join '; ')" } else { 'No episode video matches.' })"
@@ -1224,32 +1329,89 @@ function Import-Subtitle([System.IO.FileInfo]$File) {
     # Its video is being replaced in this sort: the subtitle follows the new video's name.
     if ($replacedInPass.ContainsKey($video.FullName)) { $video = [IO.FileInfo]$replacedInPass[$video.FullName] }
     Write-Diagnostic "  Matched video: $($video.Directory.Name)\$($video.Name)"
-    $name = $video.BaseName
+    return Save-MatchedSubtitle $File $video $suffix $seriesFolder
+}
+
+# The subtitle's name in the library (the video's name + its language) and the save. $SeriesFolder is
+# $null for a movie: it has no episode numbers, and no show to refresh.
+function Save-MatchedSubtitle([System.IO.FileInfo]$File, $Video, $Suffix, $SeriesFolder) {
+    $name = $Video.BaseName
     # Jellyfin and Bazarr read the language from the name (Name.ar.ass); without one it shows as Unknown.
     $language = $null
-    if (-not @($suffix | Where-Object { $_ -notin $subtitleFlags }).Count) {
+    if (-not @($Suffix | Where-Object { $_ -notin $subtitleFlags }).Count) {
         $language = Get-SubtitleLanguage $File.FullName
-        $suffix.Insert(0, $language)
+        $Suffix.Insert(0, $language)
         Write-Diagnostic "  No language in the name; read from the text: $language"
     }
-    if ($suffix.Count) { $name += '.' + ($suffix -join '.') }
-    $destination = Join-Path $video.DirectoryName ($name + $File.Extension.ToLowerInvariant())
+    if ($Suffix.Count) { $name += '.' + ($Suffix -join '.') }
+    $destination = Join-Path $Video.DirectoryName ($name + $File.Extension.ToLowerInvariant())
     # Subtitles saved before languages were added to names (Video.ass) count as this one already being there.
-    $untagged = Join-Path $video.DirectoryName ($video.BaseName + $File.Extension.ToLowerInvariant())
+    $untagged = Join-Path $Video.DirectoryName ($Video.BaseName + $File.Extension.ToLowerInvariant())
     if ($language -and (Test-Path -LiteralPath $untagged) -and -not (Test-Path -LiteralPath $destination) -and
         -not ((Get-Item -LiteralPath $untagged -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -and
         (Get-SubtitleLanguage $untagged 'und') -eq $language) { $destination = $untagged }
     if (-not $queuedInPass.Add("subtitle|$destination")) {
-        return Move-AlreadyThere $File 'Another subtitle for this episode and language is in the same batch.'
+        return Move-AlreadyThere $File "Another subtitle for this $(if ($SeriesFolder) { 'episode' } else { 'movie' }) and language is in the same batch."
     }
-    if ($video.BaseName -match '\s-\s0*\d{1,4}-0*\d{1,4}(?:\s-\s|$)|S\d+E\d+(?:E\d+|\s*[&+]\s*E?\d+|-\s*E?\d+|\s+-\s+E\d+)') {
+    if ($SeriesFolder -and $Video.BaseName -match '\s-\s0*\d{1,4}-0*\d{1,4}(?:\s-\s|$)|S\d+E\d+(?:E\d+|\s*[&+]\s*E?\d+|-\s*E?\d+|\s+-\s+E\d+)') {
         return Move-UnmatchedSubtitle $File 'Multi-episode file. Match manually.'
     }
     if (Test-Path -LiteralPath $destination) {
         if ((Get-Item -LiteralPath $destination -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe subtitle destination.' }
-        return Add-TimedSubtitle $video $File $destination $seriesFolder $true
+        return Add-TimedSubtitle $Video $File $destination $SeriesFolder $true
     }
-    return Add-TimedSubtitle $video $File $destination $seriesFolder $false
+    return Add-TimedSubtitle $Video $File $destination $SeriesFolder $false
+}
+
+# A movie subtitle ("Clayface.2026.1080p….ar.srt", "Clayface (2026).ar.srt"): the title and year are read
+# from its name, and it goes beside the only video in the one Movies folder with that title and year
+# ("Clayface (2026)", or a folder named like the release). Returns the video, or the reason there is none.
+function Find-MovieVideo([string]$Stem) {
+    # A release name can carry more than one year ("Movie.1999.REMASTERED.2009"): each reading is tried, the
+    # last year first, and the first one that finds a movie folder is used.
+    $readings = @(Get-MovieTitles $Stem)
+    if (-not $readings.Count) { return }
+    if (-not $Movies) {
+        Write-Diagnostic "  Read as the movie '$($readings[0].Title)' ($($readings[0].Year))"
+        return 'No Movies library is set for this server. Add it in Settings, then sort again.'
+    }
+    $listed = @(Get-ListedItems $Movies -Directories | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+    foreach ($wanted in $readings) {
+        Write-Diagnostic "  Read as the movie '$($wanted.Title)' ($($wanted.Year))"
+        # The folder is read every way too: Import options names it after the raw release ("Movie.1999.REMASTERED.2009").
+        $folders = @($listed | Where-Object { @(Get-MovieTitles $_.Name | Where-Object { $_.Key -eq $wanted.Key -and $_.Year -eq $wanted.Year }).Count })
+        if ($folders.Count) { break }
+    }
+    Write-Diagnostic "  Searched $MoviesLabel ($Movies): $($folders.Count) folder(s) for this title and year$(if ($folders.Count) { ': ' + ($folders.Name -join '; ') })"
+    if ($folders.Count -eq 0) { return 'The movie is not in the Movies library yet. It is tried again on the next sort after the movie is added with Import options, or within 6 hours.' }
+    if ($folders.Count -gt 1) { return "More than one movie folder matches: $($folders.Name -join '; ')" }
+    $videos = @(Get-ListedItems $folders[0].FullName | Where-Object {
+        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.Extension -in $videoExtensions -and
+            $_.BaseName -notmatch '(?i)(?:^|[-._ ])(?:sample|trailer)$'
+    })
+    if ($videos.Count -ne 1) { return "The movie folder has $($videos.Count) videos; match the subtitle by hand." }
+    $videos[0]
+}
+
+# "Title (2026)", "Title.2026.1080p.WEB-DL…", "Title 2026": the title (and a key to compare it) and the year.
+function Get-MovieTitle([string]$Name) { @(Get-MovieTitles $Name) | Select-Object -First 1 }
+
+# Every reading of a name: a year in brackets is the only one; otherwise each year-like number, the last first
+# ("Blade.Runner.2049.2017.1080p" is 2017, then 2049; "Movie.1999.REMASTERED.2009" is 2009, then 1999).
+function Get-MovieTitles([string]$Name) {
+    $bare = ($Name -replace '\s*(?:\[[^\[\]]*\]|\{[^{}]*\})', '').Trim()
+    $titles = New-Object 'System.Collections.Generic.List[string]'
+    $years = New-Object 'System.Collections.Generic.List[string]'
+    if ($bare -match '^(?<title>.+?)\s*\((?<year>(?:19|20)\d{2})\)') { $titles.Add($Matches.title); $years.Add($Matches.year) }
+    else {
+        $tokens = @([regex]::Matches($bare, '[\s._-]+(?<year>(?:19|20)\d{2})(?=$|[\s._-])'))
+        for ($i = $tokens.Count - 1; $i -ge 0; $i--) { $titles.Add($bare.Substring(0, $tokens[$i].Index)); $years.Add($tokens[$i].Groups['year'].Value) }
+    }
+    for ($i = 0; $i -lt $titles.Count; $i++) {
+        $title = ($titles[$i] -replace '[._]', ' ' -replace '\s+', ' ').Trim(' -')
+        $key = ($title -replace '[^\p{L}\p{N}]', '').ToLowerInvariant()
+        if ($key) { [pscustomobject]@{ Title = $title; Key = $key; Year = [int]$years[$i] } }
+    }
 }
 
 # Analyze a copy. Backups are associated with the destination and the exact bytes written.
@@ -1338,9 +1500,11 @@ function Add-TimedSubtitle($Video,$File,[string]$Target,$SeriesFolder,[bool]$Rep
         Save-TimedFile $tempToSave $Target $expected $File.FullName
         if ((Get-ContentHash $File.FullName) -eq $sourceHash) { [IO.File]::Delete($File.FullName) }
         [void]$seen.Remove($File.FullName)
-        Add-PendingRefresh $SeriesFolder.FullName
-        Write-IntegrationEvent 'Subtitle' $SeriesFolder.FullName $Video.FullName
-        $msg = "Imported subtitle $($File.Name) -> $([IO.Path]::GetFileName($Target)) | $note"
+        if ($SeriesFolder) {
+            Add-PendingRefresh $SeriesFolder.FullName
+            Write-IntegrationEvent 'Subtitle' $SeriesFolder.FullName $Video.FullName
+        } else { $script:movieSubtitlesAdded = $true }   # Jellyfin scans for it at the end (Request-LibraryScan)
+        $msg = "Imported subtitle $($File.Name) -> $(if (-not $SeriesFolder) { "$libraryLabel\$($Video.Directory.Name)\" })$([IO.Path]::GetFileName($Target)) | $note"
         Write-Activity $msg
         if ($Report) { Write-Host $msg }
     } finally { [IO.File]::Delete($temp); [IO.File]::Delete($adjusted) }
@@ -1503,6 +1667,23 @@ if ($OtherLibraries) {
     }
 }
 Use-Library $showLibraries[0]
+# A Movies folder that cannot be used leaves movie subtitles in UNFOUND (with the reason); it stops nothing else.
+if ($Movies) {
+    try {
+        $item = Get-Item -LiteralPath $Movies -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe folder.' }
+        $Movies = $item.FullName.TrimEnd('\')
+        # Kept apart from the Inbox and the show libraries, like those are from each other.
+        foreach ($other in @($Inbox) + @($showLibraries | ForEach-Object { $_.Shows })) {
+            if ($other -eq $Movies -or $other.StartsWith("$Movies\", 'OrdinalIgnoreCase') -or $Movies.StartsWith("$other\", 'OrdinalIgnoreCase')) {
+                throw "It overlaps $other."
+            }
+        }
+    } catch {
+        Write-Diagnostic "Movies library $MoviesLabel cannot be used, so movie subtitles wait: $Movies ($($_.Exception.Message))"
+        $Movies = $null
+    }
+}
 
 # Another sort (or the service update after it) holding the lock: this one waits for it, up to 30 minutes,
 # and then goes on by itself.
@@ -1697,6 +1878,7 @@ if ($Refresh) {
         }
     }
     Use-Library $showLibraries[0]
+    if ($movieSubtitlesAdded) { Request-LibraryScan }
 }
 $timings['Updating Jellyfin'] = $refreshClock.Elapsed.TotalSeconds
 if ($ProgressLines) {

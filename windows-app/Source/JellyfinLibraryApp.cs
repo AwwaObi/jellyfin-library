@@ -129,6 +129,9 @@ internal sealed partial class LibraryWindow : Form
     private int serverSampleCount = -1, serverPeak;
     private string lastLiveFile;
     private bool running;
+    // Servers (by Id) where a movie was added with Import options: their next full sort also retries UNFOUND
+    // (movie subtitles may wait there). Cleared only by a sort that really looked at UNFOUND (see RunJob).
+    private readonly HashSet<string> retryUnfoundServers = new HashSet<string>(StringComparer.Ordinal);
     // The sort this window runs (see StopSort): its process once started, its state folder, whether it is
     // waiting for another sort's lock, and whether the user pressed Stop sort.
     private volatile Process sortProcess;
@@ -699,6 +702,7 @@ internal sealed partial class LibraryWindow : Form
             if (copied != paths.Length || messages.Any(line => line.StartsWith("Jellyfin scan was unavailable", StringComparison.Ordinal)))
                 AppLog.Write("Movies on " + settings.Name + ": " + (paths.Length - copied) + " not added", string.Join(Environment.NewLine, messages));
             ShowText(string.Join(Environment.NewLine, messages));
+            if (copied > 0) retryUnfoundServers.Add(settings.Id ?? "");
             SetStatus(copied + (copied == 1 ? " movie copied." : " movies copied."), copied == paths.Length ? Accent : Warning);
         }
         finally { SetBusy(false); }
@@ -1627,6 +1631,8 @@ internal sealed partial class LibraryWindow : Form
             return;
         }
         var attempted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string retryServer = null;   // set when this sort retries UNFOUND for a movie added with Import options
+        bool finishedOk = false;
         if (report && !File.Exists(SessionPath()) && !Connect()) return;
         SetBusy(true);
         if (!report)
@@ -1670,12 +1676,17 @@ internal sealed partial class LibraryWindow : Form
                 if (!string.IsNullOrEmpty(settings.UploadShare))
                     parameters += " -UploadShare " + Literal(settings.UploadShare);
                 parameters += " -ShowsLabel " + Literal(settings.ShowsLabel) + " -ProgressLines";
+                // Movie subtitles dropped in the Inbox go beside their movie (see Find-MovieVideo).
+                if (!string.IsNullOrEmpty(settings.Movies))
+                    parameters += " -Movies " + Literal(settings.Movies) + " -MoviesLabel " + Literal(settings.MoviesLabel ?? "Movies");
                 // Files this app just copied into the Inbox are complete and are sorted without a settling wait.
                 string readyList = Path.Combine(profileState, "ready-files.txt");
                 File.WriteAllLines(readyList, readyFiles ?? new List<string>(), new UTF8Encoding(false));
                 parameters += " -ReadyList " + Literal(readyList);
                 if (fullTitleScan) parameters += " -FullTitleScan";
-                if (retryUnfound) parameters += " -RetryUnfound";
+                // A "sort selected" run (onlyFiles) does not look at UNFOUND, so it leaves the pending retry alone.
+                if (syncVideos == null && onlyFiles == null && retryUnfoundServers.Contains(settings.Id ?? "")) retryServer = settings.Id ?? "";
+                if (retryUnfound || retryServer != null) parameters += " -RetryUnfound";
                 string skipList = Path.Combine(profileState, "skip-files.txt");
                 if(syncVideos==null){
                     var files=InboxFiles();
@@ -1720,6 +1731,8 @@ internal sealed partial class LibraryWindow : Form
                 if (stopRequested) StopSortProcesses(process.Id, sortState, false);
             }));
             double jobSeconds = jobClock.Elapsed.TotalSeconds;
+            // A sort cut short by a stalled server ("Sorting stopped: …") left UNFOUND unsorted too.
+            finishedOk = response.Code == 0 && !stopRequested && !response.Output.Contains("Sorting stopped:");
             bool stopped = !report && stopRequested;
             if (!report)
             {
@@ -1807,6 +1820,8 @@ internal sealed partial class LibraryWindow : Form
         finally
         {
             sortProcess = null;
+            // The retry is done only when the sorter ran to the end and was not turned away by another sort.
+            if (retryServer != null && finishedOk && !sortLocked) retryUnfoundServers.Remove(retryServer);
             SetBusy(false);
             // A sort that found another one running did not look at the Inbox: its files are not marked as
             // seen, and the Inbox is tried again shortly, so files added meanwhile are not left waiting.
