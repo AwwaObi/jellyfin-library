@@ -1595,6 +1595,12 @@ do {
         $waiting = $false
         $number = 0
         $pending = @(foreach ($file in $files) {
+            # Debian has stopped publishing (see Get-ServiceStallMessage): nothing more can reach the server,
+            # so the rest of the Inbox is left for the next sort instead of waiting on each file.
+            if ($UploadShare -and $script:uploadServiceStalled) {
+                "Sorting stopped: $($files.Count - $number) file(s) not sorted. $script:uploadServiceStalled"
+                break
+            }
             Write-ProgressLine 'Sorting' (++$number) $files.Count -1 $file.Name
             if (-not (Test-Ready $file)) {
                 $waiting = $true

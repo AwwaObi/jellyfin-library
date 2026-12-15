@@ -128,9 +128,25 @@ function Assert-UploadServiceRunning([string]$Upload) {
         Update-ServerProgress $Upload
         if ($script:serverProgressAt -gt $start) { return }
     }
-    $script:uploadServiceStalled = ("The Debian upload service is not publishing uploads (queued since {0:yyyy-MM-dd HH:mm}). " +
-        "The file stays in the Inbox. On the server run: systemctl restart jellyfin-library-upload.path jellyfin-library-upload.timer") -f $oldest.ToLocalTime()
+    $script:uploadServiceStalled = Get-ServiceStallMessage $Upload $oldest
     throw $script:uploadServiceStalled
+}
+
+# Once the service is known to be stopped every later upload of the run fails at once with this (see
+# Assert-UploadServiceRunning), and the sorter leaves the rest of the Inbox alone. The sorter and the app
+# look for its first words. server-sync.json (written by Debian at the start and end of each run) gives the
+# last time the service ran, when the server has it.
+function Get-ServiceStallMessage([string]$Upload, [DateTime]$Since) {
+    $lastRun = 'unknown'
+    try {
+        $status = [IO.File]::ReadAllText((Join-Path $Upload 'server-sync.json')) | ConvertFrom-Json
+        $stamp = if ($status.Finished) { $status.Finished } else { $status.Started }
+        if ($stamp) { $lastRun = ([DateTime]::Parse($stamp, [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::RoundtripKind)).ToLocalTime().ToString('yyyy-MM-dd HH:mm') }
+    } catch {}
+    ("The Debian upload service is not publishing uploads (queued since {0:yyyy-MM-dd HH:mm}; last server run: {1}). " +
+        "The files stay in the Inbox. On the server run: sudo systemctl restart --no-block jellyfin-library-upload.service " +
+        "jellyfin-library-upload.path jellyfin-library-upload.timer") -f $Since.ToLocalTime(), $lastRun
 }
 
 # A request for this exact file that an earlier sort left in the queue: it is waited for instead of sending
@@ -319,7 +335,17 @@ function Wait-ProtectedUploads($Uploads) {
                     $item.VerifyUntil = [DateTime]::UtcNow.AddSeconds(15)
                 } elseif ([DateTime]::UtcNow -ge $item.Deadline -and ([DateTime]::UtcNow - $script:serverProgressAt).TotalMinutes -ge 3) {
                     # Past its own time, and Debian has published nothing for 3 minutes: the service has stopped.
-                    $item.Error = 'The upload is still queued and Debian has published nothing for 3 minutes. Check the Debian upload service before retrying.'; $item.Done = $true; continue
+                    # The rest of this run's uploads fail at once instead of waiting 3 minutes each.
+                    if (-not $script:uploadServiceStalled) {
+                        $since = $script:serverProgressAt
+                        try {
+                            $oldest = [IO.Directory]::EnumerateFiles([IO.Path]::GetDirectoryName($item.Ready), '*.ready') |
+                                ForEach-Object { [IO.File]::GetLastWriteTimeUtc($_) } | Sort-Object | Select-Object -First 1
+                            if ($oldest) { $since = $oldest }
+                        } catch [IO.IOException] {}
+                        $script:uploadServiceStalled = Get-ServiceStallMessage ([IO.Path]::GetDirectoryName($item.Ready)) $since
+                    }
+                    $item.Error = $script:uploadServiceStalled; $item.Done = $true; continue
                 } else { continue }
             }
             if ((Test-ListedFile $item.Target) -and ([IO.FileInfo]::new($item.Target)).Length -eq $item.Length) { $item.Done = $true }

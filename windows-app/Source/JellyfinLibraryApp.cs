@@ -129,6 +129,11 @@ internal sealed partial class LibraryWindow : Form
     private int serverSampleCount = -1, serverPeak;
     private string lastLiveFile;
     private bool running;
+    // The sort this window runs (see StopSort): its process once started, its state folder, whether it is
+    // waiting for another sort's lock, and whether the user pressed Stop sort.
+    private volatile Process sortProcess;
+    private volatile string sortState;
+    private volatile bool sortWaiting, stopRequested;
 
     public LibraryWindow()
     {
@@ -442,7 +447,11 @@ internal sealed partial class LibraryWindow : Form
         Disposed += (sender, args) => menu.Dispose();
         setupButton.Click += (sender, args) => menu.Show(setupButton, new Point(setupButton.Width, setupButton.Height), ToolStripDropDownDirection.BelowLeft);
         chooseFilesButton.Click += async (sender, args) => await ChooseFiles();
-        sortButton.Click += async (sender, args) => await RunJob(false, includeOld: true);
+        // While a sort runs the button reads «Stop sort» (see RunJob).
+        sortButton.Click += async (sender, args) => {
+            if (running) { StopSort(); return; }
+            await RunJob(false, includeOld: true);
+        };
         serverPicker.SelectedIndexChanged += (sender, args) => SelectServer();
         seriesPicker.SelectedIndexChanged += async (sender, args) => {
             if(loadingSeries)return;
@@ -1420,6 +1429,9 @@ internal sealed partial class LibraryWindow : Form
     // Called from worker threads with each line a job prints; the UI is updated on its own thread.
     private void JobLine(string line)
     {
+        // Any later progress line means the sort got the lock.
+        if (line.StartsWith("##P|", StringComparison.Ordinal))
+            sortWaiting = line.StartsWith("##P|Waiting for the previous sort", StringComparison.Ordinal);
         if (IsDisposed || !IsHandleCreated) return;
         try { BeginInvoke((Action)(() => ApplyJobLine(line))); }
         catch (InvalidOperationException) { }
@@ -1525,6 +1537,7 @@ internal sealed partial class LibraryWindow : Form
         running = busy;
         seriesPicker.Enabled = !busy;
         if (closing || IsDisposed) return;
+        sortButton.Text = "Sort Inbox";
         sortButton.Enabled = !busy && (!configured || !string.IsNullOrEmpty(settings.Shows));
         setupButton.Enabled = chooseFilesButton.Enabled = !busy;
         lastLiveFile = null;
@@ -1616,6 +1629,14 @@ internal sealed partial class LibraryWindow : Form
         var attempted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (report && !File.Exists(SessionPath()) && !Connect()) return;
         SetBusy(true);
+        if (!report)
+        {
+            sortProcess = null;
+            sortState = ProfileState(settings);
+            sortWaiting = stopRequested = false;
+            sortButton.Text = "Stop sort";
+            sortButton.Enabled = true;
+        }
         if (!quiet)
         {
             ShowText(report ? "Checking subtitle tracks…" : syncVideos != null ? "Checking subtitle timing…" : "Sorting files from the Inbox…");
@@ -1693,8 +1714,13 @@ internal sealed partial class LibraryWindow : Form
             string diagnosticPath = Path.Combine(profileState, "sort-diagnostic.log");
             long diagnosticStart = File.Exists(diagnosticPath) ? new FileInfo(diagnosticPath).Length : 0;
             var jobClock = Stopwatch.StartNew();
-            JobResult response = await Task.Run(() => report ? RunPowerShell(command) : RunPowerShell(command, JobLine));
+            JobResult response = await Task.Run(() => report ? RunPowerShell(command) : RunPowerShell(command, JobLine, process => {
+                sortProcess = process;
+                // Stop sort pressed before the process existed.
+                if (stopRequested) StopSortProcesses(process.Id, sortState, false);
+            }));
             double jobSeconds = jobClock.Elapsed.TotalSeconds;
+            bool stopped = !report && stopRequested;
             if (!report)
             {
                 // The application log gets this sort's results and the matching lines of the diagnostic log.
@@ -1715,10 +1741,18 @@ internal sealed partial class LibraryWindow : Form
                 // Every sort gets its own file; the quiet Jellyfin follow-up only when something went wrong.
                 if (!quiet || problems.Length > 0 || response.Code != 0)
                     AppLog.Write((quiet ? "Jellyfin follow-up on " : fullTitleScan ? "Episode title check on " : "Sort on ") + settings.Name +
-                        (response.Code != 0 ? " (failed, exit code " + response.Code + ")" : ""),
+                        (stopped ? " (stopped by the user)" : response.Code != 0 ? " (failed, exit code " + response.Code + ")" : ""),
                         problems.Length > 0 ? problems : response.Code != 0 ? details : "No problems.");
             }
             else if (response.Code != 0) AppLog.Write("Subtitle report failed on " + settings.Name, FormatSortOutput(response.Output, response.Errors));
+            if (stopped)
+            {
+                // Service updates and the Jellyfin follow-up wait for the next sort (it reads every pending event file).
+                if (!quiet) ShowText(string.Join(Environment.NewLine, new[] { FormatSortOutput(response.Output, ""),
+                    "Sorting stopped. Files not finished stay in the Inbox." }.Where(line => line.Length > 0)));
+                SetStatus("Sorting stopped.", Muted);
+                return;
+            }
             var syncClock = Stopwatch.StartNew();
             if (serviceSync != null && syncVideos == null)
             {
@@ -1742,6 +1776,8 @@ internal sealed partial class LibraryWindow : Form
             if (!report && syncVideos == null) RecordInboxReasons(response.Output);
             if (combined.Contains("sign-in is needed once") || System.Text.RegularExpressions.Regex.IsMatch(response.Errors, @"(?i)(?:HTTP|status code|response)\D{0,15}(401|403)\b|\((401|403)\)"))
                 SetStatus("Select Connect Jellyfin to renew your server session.", Warning);
+            else if (combined.Contains("The Debian upload service is not publishing uploads"))
+                SetStatus("The Debian upload service has stopped. Files stay in the Inbox. See the details above.", Warning);
             else if (response.Code != 0)
                 SetStatus("The operation failed. See the details above.", Warning);
             else if (combined.Contains("Review needed.") || combined.Contains("No unique matching"))
@@ -1770,6 +1806,7 @@ internal sealed partial class LibraryWindow : Form
         }
         finally
         {
+            sortProcess = null;
             SetBusy(false);
             // A sort that found another one running did not look at the Inbox: its files are not marked as
             // seen, and the Inbox is tried again shortly, so files added meanwhile are not left waiting.
@@ -1894,13 +1931,118 @@ internal sealed partial class LibraryWindow : Form
         }
     }
 
+    // Stop sort: ends this window's sort with everything it started. A sort still waiting for the lock
+    // also ends the sort holding it for the same server (one left running by an earlier window or version).
+    // What a stopped sort left half made is cleared by the next one (Clear-PartialFiles).
+    private void StopSort()
+    {
+        if (stopRequested) return;
+        stopRequested = true;   // set before sortProcess is read: see the started callback in RunJob
+        sortButton.Text = "Stopping…";
+        sortButton.Enabled = false;
+        SetStatus("Stopping the sort…", Muted);
+        Process sorter = sortProcess;
+        if (sorter == null) return;   // not started yet: RunJob stops it as soon as it starts
+        int id;
+        try { id = sorter.Id; } catch (InvalidOperationException) { return; }
+        string stateDirectory = sortState;
+        bool waiting = sortWaiting;
+        Task.Run(() => StopSortProcesses(id, stateDirectory, waiting));
+    }
+
+    private static void StopSortProcesses(int sorterId, string stateDirectory, bool waiting)
+    {
+        try
+        {
+            var all = ProcessTable();
+            var ours = ProcessTree(all, sorterId);
+            var targets = new List<int>(ours);
+            if (waiting && !string.IsNullOrEmpty(stateDirectory))
+            {
+                string marker = " -StateDirectory " + Literal(stateDirectory) + " ";
+                foreach (var entry in all.Values)
+                {
+                    if (ours.Contains(entry.Id) || !IsSorterFor(entry, marker)) continue;
+                    foreach (int id in ProcessTree(all, entry.Id)) if (!targets.Contains(id)) targets.Add(id);
+                    AppLog.Write("Stopped the previous sort (process " + entry.Id + ", started " + entry.Started.ToString("yyyy-MM-dd HH:mm") + ")");
+                }
+            }
+            // Parents first, so none of them starts a new child meanwhile.
+            foreach (int id in targets)
+            {
+                try { using (var process = Process.GetProcessById(id)) process.Kill(); }
+                catch (ArgumentException) { }            // already ended
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }   // ending already, or not ours to end
+            }
+        }
+        catch (Exception error) { AppLog.Write("Stopping the sort failed", error.ToString()); }
+    }
+
+    private sealed class ProcessEntry { public int Id, Parent; public DateTime Started; public string Name, CommandLine; }
+
+    private static Dictionary<int, ProcessEntry> ProcessTable()
+    {
+        var table = new Dictionary<int, ProcessEntry>();
+        using (var search = new System.Management.ManagementObjectSearcher(
+            "SELECT ProcessId, ParentProcessId, CreationDate, Name, CommandLine FROM Win32_Process"))
+        using (var results = search.Get())
+            foreach (System.Management.ManagementObject item in results)
+                using (item)
+                {
+                    var entry = new ProcessEntry {
+                        Id = Convert.ToInt32(item["ProcessId"]), Parent = Convert.ToInt32(item["ParentProcessId"]),
+                        Name = item["Name"] as string ?? "", CommandLine = item["CommandLine"] as string ?? ""
+                    };
+                    string created = item["CreationDate"] as string;
+                    entry.Started = created == null ? DateTime.MinValue : System.Management.ManagementDateTimeConverter.ToDateTime(created);
+                    table[entry.Id] = entry;
+                }
+        return table;
+    }
+
+    // The process and its descendants, parents before children. A child must have started after its parent
+    // (a reused parent id is not followed).
+    private static List<int> ProcessTree(Dictionary<int, ProcessEntry> all, int rootId)
+    {
+        var tree = new List<int>();
+        if (!all.ContainsKey(rootId)) return tree;
+        tree.Add(rootId);
+        for (int i = 0; i < tree.Count; i++)
+        {
+            ProcessEntry parent = all[tree[i]];
+            foreach (var child in all.Values)
+                if (child.Parent == parent.Id && child.Id != parent.Id && child.Started >= parent.Started && !tree.Contains(child.Id))
+                    tree.Add(child.Id);
+        }
+        return tree;
+    }
+
+    // A sorter for the same server: PowerShell running the bundled sorter with this state folder.
+    private static bool IsSorterFor(ProcessEntry entry, string marker)
+    {
+        if (!entry.Name.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase) &&
+            !entry.Name.Equals("pwsh.exe", StringComparison.OrdinalIgnoreCase)) return false;
+        string text = entry.CommandLine;
+        var encoded = System.Text.RegularExpressions.Regex.Match(text, @"(?i)\s-(?:EncodedCommand|enc|e)\s+([A-Za-z0-9+/=]+)");
+        if (encoded.Success)
+        {
+            try { text = Encoding.Unicode.GetString(Convert.FromBase64String(encoded.Groups[1].Value)); }
+            catch (FormatException) { return false; }
+        }
+        return text.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0 &&
+            text.IndexOf(" -Inbox ", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)[\\/]sorter-[0-9A-F]+\.ps1'");
+    }
+
     private static string WorkerCommand(string command)
     {
         return Convert.ToBase64String(Encoding.Unicode.GetBytes(
             "if ([Console]::ReadLine() -ne 'run') { exit 1 }\n" + command));
     }
 
-    private static JobResult RunPowerShell(string command, Action<string> onLine)
+    // started: told the process once it runs (the sort keeps it for Stop sort).
+    private static JobResult RunPowerShell(string command, Action<string> onLine, Action<Process> started = null)
     {
         if (onLine == null) return RunPowerShell(command);
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
@@ -1926,6 +2068,7 @@ internal sealed partial class LibraryWindow : Form
             {
                 Task<string> stderr = process.StandardError.ReadToEndAsync();
                 process.BeginOutputReadLine();
+                if (started != null) started(process);
                 process.WaitForExit();
                 process.WaitForExit(); // returns once every output line has been delivered
                 lock (output)

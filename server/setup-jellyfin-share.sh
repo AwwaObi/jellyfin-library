@@ -591,6 +591,19 @@ fi
 stage='enabling the local upload service'
 publisher=$(command -v python3)
 install -m 0644 -- "${script_path%/*}/publish-media.py" "$runtime/publish-media.py"
+# alass beside publish-media.py lets the server sync subtitles to the video (it also needs ffmpeg and ffprobe);
+# without it the Windows app syncs them itself. Its license goes with it.
+if [[ -f ${script_path%/*}/alass-linux64 ]]; then
+    install -m 0755 -- "${script_path%/*}/alass-linux64" "$runtime/alass-linux64" ||
+        fail 'Unable to install alass-linux64 for subtitle sync.'
+    [[ ! -f ${script_path%/*}/alass-LICENSE.txt ]] ||
+        install -m 0644 -- "${script_path%/*}/alass-LICENSE.txt" "$runtime/alass-LICENSE.txt" || true
+    if [[ ! -x /usr/lib/jellyfin-ffmpeg/ffmpeg ]] && ! { command -v ffmpeg && command -v ffprobe; } >/dev/null; then
+        printf 'Subtitle sync on the server also needs ffmpeg (apt install ffmpeg); until then the Windows app syncs subtitles.\n'
+    fi
+else
+    printf 'alass-linux64 is not beside this script: subtitles are synced by the Windows app, not on the server.\n'
+fi
 unit_quote() {
     local argument=$1
     argument=${argument//\\/\\\\}; argument=${argument//\"/\\\"}; argument=${argument//%/%%}
@@ -625,6 +638,10 @@ StartLimitIntervalSec=0
 [Service]
 Type=oneshot
 ExecStart=$command_line
+# A run that hangs would hold every later upload: while it is "activating" the folder watch and the timer
+# only fold into it. Past this it is ended, and the timer starts a fresh run (unfinished requests stay queued).
+# Generous, because a long batch of subtitle syncs (up to 15 minutes each) is normal work.
+TimeoutStartSec=2h
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

@@ -4,6 +4,7 @@ sets the old video aside in the upload folder's "replaced" folder (see set_aside
 
 import concurrent.futures
 import contextlib
+import datetime
 import errno
 import json
 import os
@@ -384,11 +385,14 @@ def sync_subtitle(folder, name, video):
 
 
 def write_capabilities(queue):
-    """server-sync.json tells the app whether this server syncs subtitles (if not, the app syncs them itself)."""
+    """server-sync.json tells the app whether this server syncs subtitles (if not, the app syncs them itself),
+    and when this service last started (the app names it when uploads stop being published). Written at the
+    start of a run only: a write as the run ends could start the service again, and again."""
     temporary = '.capabilities-' + uuid.uuid4().hex
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=queue)
+    started = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     with os.fdopen(fd, 'w', encoding='utf-8') as out:
-        json.dump({'Sync': SYNC_PROBLEM is None, 'Workers': SYNC_WORKERS, 'Problem': SYNC_PROBLEM}, out)
+        json.dump({'Sync': SYNC_PROBLEM is None, 'Workers': SYNC_WORKERS, 'Problem': SYNC_PROBLEM, 'Started': started}, out)
     os.replace(temporary, 'server-sync.json', src_dir_fd=queue, dst_dir_fd=queue)
 
 
@@ -406,6 +410,7 @@ def process(folder, roots):
         seen = set()
         with concurrent.futures.ThreadPoolExecutor(SYNC_WORKERS) as pool:
             syncing = []
+            last_look = False
             while True:
                 # Repeat until a pass finds nothing new and no sync is running, so uploads finished during a run
                 # are not left waiting.
@@ -413,7 +418,14 @@ def process(folder, roots):
                            if name not in seen and re.fullmatch(r'[a-f0-9]{32}\.ready', name)]
                 syncing = [job for job in syncing if not job.done()]
                 if not pending and not syncing:
-                    return
+                    # One more look a few seconds later: a request queued while this run ends starts no new run
+                    # (systemd folds it into this one), so it would wait for the slow timer.
+                    if last_look:
+                        return
+                    last_look = True
+                    time.sleep(3)
+                    continue
+                last_look = False
                 if not pending:
                     time.sleep(1)
                     continue

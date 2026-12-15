@@ -8,7 +8,7 @@ if ($LASTEXITCODE) { throw "Timing build failed" }
 & $csc /nologo /target:winexe /optimize+ /out:"$out\Jellyfin-Library.exe" `
     /win32icon:"$w\assets\app.ico" /win32manifest:"$w\JellyfinLibraryApp.manifest" `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll /r:System.Web.Extensions.dll `
-    /r:System.Net.Http.dll /r:System.Security.dll /r:System.Xml.dll /r:Microsoft.VisualBasic.dll `
+    /r:System.Net.Http.dll /r:System.Management.dll /r:System.Security.dll /r:System.Xml.dll /r:Microsoft.VisualBasic.dll `
     /resource:"$w\assets\JellyfinLogo,JellyfinLogo" `
     /resource:"$w\jellyfin-subtitle-report.ps1,SubtitleReport" `
     /resource:"$w\jellyfin-episode-inbox.ps1,EpisodeSorter" `
@@ -51,6 +51,7 @@ foreach ($relative in @(
     'Tests/Race.ps1',
     'Tests/Report.ps1',
     'Tests/Selected.ps1',
+    'Tests/Stalled.ps1',
     'Tests/Transfer.ps1',
     'Tests/VerifySetup.ps1'
 )) {
